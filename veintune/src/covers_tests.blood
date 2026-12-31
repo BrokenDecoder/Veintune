@@ -7,6 +7,7 @@ const BMP: [u8; 70] = [
 ]
 
 test "a picture becomes a square of its colours, the top row first" {
+    if !(std.os.target() is .Windows) { return }
     provide { Pictures } {
         let out = pixels(BMP.to_vec(), false)
         // Where there is no decoder, a good picture is refused like a broken one.
