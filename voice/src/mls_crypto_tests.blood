@@ -1,0 +1,65 @@
+/// Values for cipher suite 2 published by the MLS working group (mls-implementations,
+/// crypto-basics.json and key-schedule.json).
+namespace voice.mls_crypto_tests
+
+priv fn hex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+test "references_match_the_published_value" {
+    let got = voice.mls_crypto.reference("RefHash", hex("feb64672017685dc26d0b7fc41cd96d8bef40af09002eb5aa9a52580c80f0b2e")?)
+    assert std.enc.hex_str(got) == "8f508c2f89d2797b6882ee487dc2832b2b6d59b27681293c2c2c3f1f0e6cd54f"
+}
+
+test "derived_secrets_match_the_published_values" {
+    let expanded = voice.mls_crypto.expand(
+        hex("194d4e81c3f9fcfbc40e2cf3f5b104d0f51e71b5a7f1e4ddd70cc8d4a3620e5f")?, "ExpandWithLabel",
+        hex("453c420d63ecb1a8da89d3569770c42bad572864f3709d1e9dd19a0961cbf5e1")?, 16,
+    )?
+    assert std.enc.hex_str(expanded) == "5710680c556304f4aec67aab4abbc1b1"
+    let derived = voice.mls_crypto.derive(hex("7165576616048aa145d20f7c1d460e2d9d8bbde882bc3bb0750d50e369809f99")?, "DeriveSecret")?
+    assert std.enc.hex_str(derived) == "1ecafd3d40cb32cae416e09bc01da56357d00cb094f74e3c69c2969216e50afc"
+    let ratcheted = voice.mls_crypto.derive_for(
+        hex("62db8a06300e98dbfd2c831e18544873cec3a2c1ba852fcee8423ff3c08e397e")?, "DeriveTreeSecret", 2694881440, 32,
+    )?
+    assert std.enc.hex_str(ratcheted) == "298ab27d2e621d9fc079126d9ffce5259fa0d58697267b40bfadf805b01d0d3c"
+}
+
+test "a_published_signature_verifies" {
+    let public = hex("04448971fc06de011d780cf68fd27e2570322d04079f529c3deb48a2015fdd828162c570264e051b5856e8111171fb0341907173aefa665682c2549af982a31483")?
+    let content = hex("a0dda617ce4685d764c762b11186b6d60ff8de85ff01eca2413bd4ecfd3b3a57")?
+    let signature = hex("304402206042e397e1bb78951709790e3446b13bf17f9c641aaed92fb1768b5bc99dd98402202465153d91dd79e808286088768d8ed150381f3675498d6e150ae713be43387b")?
+    voice.mls_crypto.check(public, "SignWithLabel", content, signature)?
+    let key = voice.p256.key_pair(voice.p256_tests.bytes32("207c472d3efaf6737a6f5ae14a3c33a139034865364a128bca5475c85cc02fe0")?)?
+    assert std.bytes.eq(key.public, public)
+    assert (try voice.mls_crypto.check(public, "OtherLabel", content, signature)).is_err()
+}
+
+test "a_published_ciphertext_opens" {
+    let key = voice.p256.key_pair(voice.p256_tests.bytes32("ff21771424dadd640e05c67983aafe19b4d8df50783a0c2decc17d0c7ca4cc17")?)?
+    let plain = voice.mls_crypto.open(
+        key, "EncryptWithLabel", hex("e27e3b0104990cca866751732c82787af4dcf265c893f77e31bcfd679370e24e")?,
+        hex("041fae8a8173cad50c0cc6d55f148ff8edda63083b3673cf6dce6a0ae6ee3f0b61505470309dade87ac5ccdb581da3e9ddf6726949d5a92b65dcad6c8679c7313e")?,
+        hex("98b7d4edc79f4a90f65434050f75e31a3bc6501c584d41abd6ed5fe3c2db9de22d25ef40c45cce7d0fcc881d7d27af2f")?,
+    )?
+    assert std.enc.hex_str(plain) == "38a6b327573639d654b5b729336cf74d01728cf4fa9af81a0ef1814ffc1d492f"
+}
+
+test "the_key_schedule_matches_the_published_epoch" {
+    let context = hex("0001000220a897b53575b4dd35fed4466e4e714bfa949eaa72e616a9c68a47b39cb7a60d2e0000000000000000209769e302a99c457350a8e636009b12a2fee068664004606d6318eb3a1977d818205e57c9364dc71f0f71b19ffe561ab77257c490708a47e29f8f73f2b318201d2f00")?
+    let joiner = voice.mls_group.joiner_secret(
+        hex("a897b53575b4dd35fed4466e4e714bfa949eaa72e616a9c68a47b39cb7a60d2e")?,
+        hex("a22606222e350fd7f0937168fe7548fb06626ab143cba7611d641693b1447509")?, context,
+    )?
+    assert std.enc.hex_str(joiner) == "b3e94856e4ac46ce5a92176b7a1d97e1b8c5e4d50aff1bb25c7387b756dafd52"
+    let got = voice.mls_group.enter(joiner, hex("e871b247379522395689182736cb3d1e7b108d6ae934b802223975de8dc3f80b")?, context)?
+    assert std.enc.hex_str(got.welcome) == "159dc69117edda2a8d7f01f7b3ee9252a576e38e3524ebf8dbd59efa39ef3332"
+    assert std.enc.hex_str(got.secrets.init) == "8669c65d78b3f0ffea3d0e5d2205eb799ec39b97dada7624af0ccc3fa65bcd60"
+    assert std.enc.hex_str(got.secrets.confirm) == "9d8dd78766b9391995f0cd122bff536c01e056ae3c29fbd8dca3a128f1a097ba"
+    assert std.enc.hex_str(got.secrets.membership) == "136eed7ac9f27002cbb4bc47d91676341df8c8eaa8349828dd51d22d5ffb3f43"
+    assert std.enc.hex_str(got.secrets.exporter) == "37b4777fbfa0bb7b83d5a4e52d1d249000564918b96436704595c36b57c1e366"
+    assert std.enc.hex_str(got.secrets.authenticator) == "6bb5c0d569550a2c7e1917b0ebeef193b703281fc5eaa3392b3125c8e394f69d"
+    let exported = voice.mls_group.export_from(
+        got.secrets.exporter, "9ba13d54ecdec7cbefcb47b4268d7b1990fabc6d6e67681e167959389d84e4e4",
+        hex("884f1af892ab002f5be4c5d5081ade9e0e6418c6ea7a9a92e90534f19dcef785")?, 32,
+    )?
+    assert std.enc.hex_str(exported) == "fb21b093a965ca191ddc236dd38791d738d37818d8d3861020151dfdd8ee70b0"
+}

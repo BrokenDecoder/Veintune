@@ -1,0 +1,149 @@
+/// Where a track's bytes come from: a file, or a program that writes them to its output.
+namespace voice.source
+
+/// Largest file that is read.
+const MAX_FILE: u64 = 536_870_912
+/// Reads in one go, so that a fast source cannot hold up the sound.
+const READS: u64 = 16
+/// How long a program may take to exit after its last byte.
+const EXIT_NS: u64 = 2_000_000_000
+
+/// What to play.
+pub enum Source {
+    /// A WebM or Ogg file with Opus in it.
+    File { path: str }
+    /// A program and its arguments, which writes such a file to its standard output.
+    Program { line: Vec<str> }
+}
+
+/// A source being read. `cut` says why, when a program failed after it had brought some sound.
+pub struct Tap { child: Option<std.sys.IoChild>, cut: Option<str> }
+
+priv fn trouble(what: str, e: std.sys.IoError) -> voice.codec.Refused { voice.codec.Refused { why: "$what: $e" } }
+
+/// A tap with nothing behind it.
+pub fn idle() -> Tap { Tap { child: .None, cut: .None } }
+
+/// Starts reading `s` in place of what was read before; a file goes into the deck whole.
+pub fn start(mut t: Tap, s: Source, mut deck: voice.deck.Deck) needs { std.sys.Process, std.sys.Fs } fails { voice.codec.Refused } {
+    stop(mut t)
+    t.cut = .None
+    match s {
+        .File { path } => {
+            let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch { e => fail trouble("cannot read the file", e) }
+            voice.deck.feed(mut deck, bytes)?
+            finish(mut deck)?
+        },
+        .Program { line } => {
+            if line.is_empty() { fail voice.codec.refused("there is no program to run") }
+            let cmd = std.sys.command(line[0])
+            for i in 1..line.len() { std.sys.arg(mut cmd, line[i]) }
+            let how = std.sys.SpawnOptions.piped()
+            how.stdin = .Null
+            let child = std.sys.spawn_io(cmd, how) catch { e => fail trouble("cannot run ${line[0]}", e) }
+            put(mut t, move child)
+        },
+    }
+}
+
+priv fn finish(mut deck: voice.deck.Deck) fails { voice.codec.Refused } {
+    voice.deck.finish(mut deck)?
+    if deck.packets.is_empty() { fail voice.codec.refused("there is no Opus audio in it") }
+}
+
+/// Refuses a file that is neither WebM nor Ogg by its first bytes, so that a large one is not read for nothing.
+pub fn check_kind(path: str) needs { std.sys.Fs } fails { voice.codec.Refused } {
+    let start = std.bytes.Bytes.new()
+    try {
+        let f = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close(move f) ?? ()
+        let _ = std.sys.Fs.read_at(f, 0, voice.deck.MAGIC, mut start)?
+    } catch { std.sys.IoError { path: at, kind } => fail trouble("cannot read the file", std.sys.IoError { path: at.clone(), kind }) }
+    voice.deck.check_start(start)?
+}
+
+/// How long the Opus file at `path` plays, in milliseconds.
+pub fn length_of_file(path: str) -> u64 needs { std.sys.Fs } fails { voice.codec.Refused } {
+    check_kind(path)?
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch { e => fail trouble("cannot read the file", e) }
+    let deck = voice.deck.create(0)
+    voice.deck.feed(mut deck, bytes)?
+    finish(mut deck)?
+    voice.deck.length(deck)
+}
+
+/// The last line of `text` that says anything.
+priv fn last_line(text: str) -> str {
+    let out = "no message"
+    for line in text.lines() {
+        if !line.trim().is_empty() { out = line.trim() }
+    }
+    out
+}
+
+/// Ends a program whose output is over. A program that failed after bringing some sound is no
+/// error, so that the sound is heard; the answer then says why it failed.
+priv fn conclude(move child: std.sys.IoChild, mut deck: voice.deck.Deck) -> Option<str> needs { std.sys.Process } fails { voice.codec.Refused } {
+    let exited: bool = try { child.wait_within(EXIT_NS)?.is_some() } catch { std.sys.IoError { .. } => false }
+    if !exited {
+        std.sys.IoChild.abort(move child)
+        finish(mut deck)?
+        return .None
+    }
+    let out = std.sys.IoChild.close(move child) catch { e => fail trouble("the program did not end", e) }
+    let good = out.status is .Code { code } && code == 0
+    if !good && deck.packets.is_empty() { fail voice.codec.Refused { why: last_line(out.stderr) } }
+    finish(mut deck)?
+    if good { .None } else { .Some(last_line(out.stderr)) }
+}
+
+/// Moves what has arrived into the deck, without waiting.
+pub fn pump(mut t: Tap, mut deck: voice.deck.Deck) needs { std.sys.Process } fails { voice.codec.Refused } {
+    let .Some(child) = std.mem.take(mut t.child) else { return }
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..READS {
+        if !voice.deck.wants(deck) { break }
+        buf.clear()
+        let got: Option<u64> = try { .Some(child.read_stdout_within(mut buf, 0)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            // A pipe whose writer is gone is at its end.
+            std.sys.IoError { .. } => .Some(0),
+        }
+        let .Some(n) = got else { break }
+        if n == 0 {
+            t.cut = conclude(move child, mut deck)?
+            return
+        }
+        let fed = try voice.deck.feed(mut deck, buf)
+        if fed is .Err(e) {
+            std.sys.IoChild.abort(move child)
+            fail e.clone()
+        }
+    }
+    put(mut t, move child)
+}
+
+/// Keeps `child`; whatever was there before is ended.
+priv fn put(mut t: Tap, move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.mem.replace(mut t.child, .Some(move child)) {
+        .Some(old) => std.sys.IoChild.abort(move old),
+        .None => {},
+    }
+}
+
+/// Stops reading, and ends the program.
+pub fn stop(mut t: Tap) needs { std.sys.Process } {
+    match move std.mem.take(mut t.child) {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}
+
+/// Stops reading for good.
+pub fn close(move t: Tap) needs { std.sys.Process } {
+    let Tap { child, cut: _ } = move t
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}

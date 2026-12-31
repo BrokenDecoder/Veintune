@@ -1,0 +1,121 @@
+/// Takes the Opus packets out of an Ogg stream as its bytes arrive (RFC 3533 and RFC 7845).
+namespace voice.ogg
+
+const HEADER_LEN: u64 = 27
+const FULL_SEGMENT: u8 = 255
+/// The two packets that describe the stream before its sound starts.
+const HEAD_PACKETS: u64 = 2
+/// More than any Opus packet needs; a longer one means the stream is broken.
+const MAX_PACKET: u64 = 1_048_576
+
+/// The bit of a page that ends the stream.
+const LAST_PAGE: u8 = 4
+
+pub struct Ogg { rx: Vec<u8>, partial: Vec<u8>, seen: u64, notes: voice.opus.Notes }
+
+pub fn create() -> Ogg { Ogg { rx: [], partial: [], seen: 0, notes: voice.opus.Notes {} } }
+
+const MARK_LEN: u64 = 4
+const CHECKSUM_AT: u64 = 22
+
+/// Whether a page starts at `at`.
+priv fn is_page(b: Vec<u8>, at: u64) -> bool { b[at] == 0x4F && b[at + 1] == 0x67 && b[at + 2] == 0x67 && b[at + 3] == 0x53 }
+
+/// The next place from `at` where a page starts, or could once more bytes are there.
+priv fn next_page(b: Vec<u8>, at: u64) -> u64 {
+    let i = at
+    while i + MARK_LEN <= b.len() {
+        if is_page(b, i) { return i }
+        i += 1
+    }
+    i
+}
+
+/// The checksum of RFC 3533, in which the page's own checksum counts as zeros.
+fn checksum(b: Vec<u8>, at: u64, end: u64) -> u64 {
+    let crc: u64 = 0
+    for i in at..end {
+        let byte: u64 = if i - at >= CHECKSUM_AT && i - at < CHECKSUM_AT + 4 { 0 } else { b[i].to_u64() }
+        crc = crc ^ (byte << 24)
+        for _ in 0..8 { crc = if crc & 0x8000_0000 != 0 { ((crc << 1) ^ 0x04C1_1DB7) & 0xFFFF_FFFF } else { crc << 1 } }
+    }
+    crc
+}
+
+/// Whether the page from `at` to `end` can be trusted: another one follows it, or as much of one
+/// as has arrived, or else its checksum is right. A damaged length fails both.
+priv fn is_whole(b: Vec<u8>, at: u64, end: u64) -> bool {
+    let mark: [u8; 4] = [0x4F, 0x67, 0x67, 0x53]
+    let follows = true
+    for i in 0..std.num.min(MARK_LEN, b.len() - end) {
+        if b[end + i] != mark[i] { follows = false }
+    }
+    if follows { return true }
+    let said: u64 = 0
+    for i in 0..4 { said |= b[at + CHECKSUM_AT + i].to_u64() << (8 * i) }
+    said == checksum(b, at, end)
+}
+
+/// Takes in more bytes and answers with the packets they complete.
+pub fn feed(mut o: Ogg, bytes: [u8]) -> Vec<Vec<u8>> fails { voice.codec.Refused } {
+    o.rx.push_bytes(bytes)
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while o.rx.len() - at >= HEADER_LEN {
+        if !is_page(o.rx, at) {
+            if o.seen < HEAD_PACKETS { fail voice.codec.refused("the Ogg stream is malformed") }
+            // Damage: what was begun is lost, and reading goes on at the next page.
+            o.partial = []
+            at = next_page(o.rx, at + 1)
+            continue
+        }
+        let count = o.rx[at + 26].to_u64()
+        let body = at + HEADER_LEN + count
+        if body > o.rx.len() { break }
+        let total: u64 = 0
+        for i in 0..count { total += o.rx[at + HEADER_LEN + i].to_u64() }
+        if body + total > o.rx.len() { break }
+        if o.seen >= HEAD_PACKETS && !is_whole(o.rx, at, body + total) {
+            o.partial = []
+            at = next_page(o.rx, at + 1)
+            continue
+        }
+        let from = body
+        for i in 0..count {
+            let size = o.rx[at + HEADER_LEN + i]
+            o.partial.push_bytes(o.rx.slice(from, from + size.to_u64()))
+            from += size.to_u64()
+            if o.partial.len() > MAX_PACKET { fail voice.codec.refused("an Ogg packet is too large") }
+            // A segment of full length means that the packet goes on.
+            if size == FULL_SEGMENT { continue }
+            if o.seen == 0 && !std.bytes.starts_with(o.partial, std.bytes.of_str("OpusHead")) {
+                fail voice.codec.refused("the Ogg stream is not Opus")
+            }
+            if o.seen == 0 { voice.opus.read_head(mut o.notes, o.partial) }
+            if o.seen == 1 { voice.opus.read_tags(mut o.notes, o.partial) }
+            o.seen += 1
+            if o.seen > HEAD_PACKETS { out.push(o.partial.clone()) }
+            o.partial = []
+        }
+        if o.rx[at + 5] & LAST_PAGE != 0 {
+            let place: u64 = 0
+            for i in 0..8 { place |= o.rx[at + 6 + i].to_u64() << (8 * i) }
+            o.notes.end = .Some(place)
+        }
+        at = body + total
+    }
+    o.rx = o.rx.slice(at, o.rx.len())
+    out
+}
+
+/// The packets that still are in a stream that has ended. A page that never became whole had a
+/// damaged length, and good pages may stand behind its start.
+pub fn finish(mut o: Ogg) -> Vec<Vec<u8>> fails { voice.codec.Refused } {
+    let out: Vec<Vec<u8>> = []
+    while o.seen >= HEAD_PACKETS && o.rx.len() > HEADER_LEN {
+        o.partial = []
+        o.rx = o.rx.slice(next_page(o.rx, 1), o.rx.len())
+        out.append_move(feed(mut o, [])?)
+    }
+    out
+}

@@ -1,0 +1,303 @@
+/// The voice gateway conversation (version 8), without its socket: what comes in, and what to do.
+namespace voice.gateway
+
+/// Where a call is and who joins it, as Discord hands it to the bot.
+pub struct Place { guild: u64, channel: u64, user: u64, session_id: str, token: str, endpoint: str }
+
+/// Something for the shell to do.
+pub enum Do {
+    Text { text: str }
+    Binary { bytes: Vec<u8> }
+    /// Open UDP to this address and ask how we look from outside.
+    Discover { address: str, port: u64, ssrc: u64 }
+    /// Worth a line in the log.
+    Note { why: str }
+}
+
+pub struct Gate {
+    place: Place,
+    dave: voice.dave.Session,
+    /// The last numbered message seen, which heartbeats and resumes repeat.
+    seq: i64,
+    beat_ms: u64,
+    next_beat: Option<u64>,
+    beat_sent: Option<u64>,
+    /// How long the last heartbeat took, in milliseconds.
+    ping: i64,
+    mode: Option<voice.transport.Mode>,
+    ssrc: u64,
+    stream: Option<voice.transport.Stream>,
+}
+
+pub fn create(move place: Place) -> Gate needs { std.sys.Random } fails { voice.codec.Refused } {
+    let dave = voice.dave.create(place.user, place.channel)?
+    Gate {
+        place, dave, seq: -1, beat_ms: 0, next_beat: .None, beat_sent: .None, ping: -1, mode: .None, ssrc: 0,
+        stream: .None,
+    }
+}
+
+// Building messages.
+
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn message(op: u64, move d: std.json.ObjectBuilder) -> Do {
+    let out = std.json.object()
+    out.push("op", std.json.Value.from_u64(op))
+    out.push("d", d.finish())
+    .Text { text: out.finish().encode() }
+}
+
+priv fn credentials(g: Gate) -> std.json.ObjectBuilder {
+    let d = std.json.object()
+    d.push("server_id", text("${g.place.guild}"))
+    d.push("session_id", text(g.place.session_id))
+    d.push("token", text(g.place.token))
+    d
+}
+
+/// The first message on a new connection.
+pub fn identify(g: Gate) -> Do {
+    let d = credentials(g)
+    d.push("user_id", text("${g.place.user}"))
+    d.push("max_dave_protocol_version", std.json.Value.from_u64(voice.dave.VERSION))
+    message(0, move d)
+}
+
+/// The first message on a connection that carries on an earlier one.
+pub fn resume(g: Gate) -> Do {
+    let d = credentials(g)
+    d.push("seq_ack", std.json.Value.from_i64(g.seq))
+    message(7, move d)
+}
+
+/// Tells the gateway where our packets come from, once discovery has answered.
+pub fn select(g: Gate, seen: voice.transport.Outside) -> Do {
+    let data = std.json.object()
+    data.push("address", text(seen.address))
+    data.push("port", std.json.Value.from_u64(seen.port))
+    data.push("mode", text(voice.transport.mode_name(g.mode ?? .XChaCha20Poly1305)))
+    let d = std.json.object()
+    d.push("protocol", text("udp"))
+    d.push("data", data.finish())
+    message(1, move d)
+}
+
+/// Must be sent before the first packet.
+pub fn speaking(g: Gate) -> Do {
+    let d = std.json.object()
+    d.push("speaking", std.json.Value.from_u64(1))
+    d.push("delay", std.json.Value.from_u64(0))
+    d.push("ssrc", std.json.Value.from_u64(g.ssrc))
+    message(5, move d)
+}
+
+/// Asks not to be sent anyone's audio, which a player has no use for.
+priv fn deaf() -> Do {
+    let d = std.json.object()
+    d.push("any", std.json.Value.from_u64(0))
+    message(15, move d)
+}
+
+priv fn transition(op: u64, id: u64) -> Do {
+    let d = std.json.object()
+    d.push("transition_id", std.json.Value.from_u64(id))
+    message(op, move d)
+}
+
+priv fn binary(op: u8, bytes: Vec<u8>) -> Do {
+    let out: Vec<u8> = [op]
+    out.push_bytes(bytes)
+    .Binary { bytes: out }
+}
+
+priv fn carry(answers: Vec<voice.dave.Answer>) -> Vec<Do> {
+    let out: Vec<Do> = []
+    for a in answers {
+        match a {
+            .KeyPackage { bytes } => out.push(binary(26, bytes)),
+            .CommitWelcome { bytes } => out.push(binary(28, bytes)),
+            .Ready { transition: id } => out.push(transition(23, id)),
+            .Invalid { transition: id } => out.push(transition(31, id)),
+        }
+    }
+    out
+}
+
+// Reading messages.
+
+priv fn wrong(field: str) -> voice.codec.Refused { voice.codec.Refused { why: "the voice gateway sent no usable '$field'" } }
+
+priv fn field(v: std.json.Value, name: str) -> std.json.Value fails { voice.codec.Refused } {
+    let .Some(x) = v.get_view(name) else { fail wrong(name) }
+    x.to_owned()
+}
+
+priv fn whole(v: std.json.Value, name: str) -> u64 fails { voice.codec.Refused } {
+    let .Some(n) = field(v, name)?.as_u64() else { fail wrong(name) }
+    n
+}
+
+priv fn words(v: std.json.Value, name: str) -> str fails { voice.codec.Refused } {
+    let .Some(s) = field(v, name)?.as_str() else { fail wrong(name) }
+    s
+}
+
+/// A user id, which JSON carries as text.
+priv fn user(s: str) -> u64 fails { voice.codec.Refused } {
+    std.num.parse_u64(s) catch { _ => fail wrong("user_id") }
+}
+
+priv fn items(v: std.json.Value, name: str) -> Vec<std.json.Value> fails { voice.codec.Refused } {
+    let list = field(v, name)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(x) { out.push(x.to_owned()) }
+    }
+    out
+}
+
+/// Opcode 2: what the server offers.
+priv fn ready(mut g: Gate, d: std.json.Value) -> Vec<Do> fails { voice.codec.Refused } {
+    let offered = [m.as_str() ?? "" for m in items(d, "modes")?]
+    let .Some(mode) = voice.transport.choose(offered) else { fail voice.codec.refused("the voice server offers no known encryption") }
+    g.mode = .Some(mode)
+    g.ssrc = whole(d, "ssrc")?
+    [.Discover { address: words(d, "ip")?, port: whole(d, "port")?, ssrc: g.ssrc }]
+}
+
+/// Opcode 4: the transport key, and whether the call is end-to-end encrypted.
+priv fn described(mut g: Gate, d: std.json.Value) -> Vec<Do> needs { std.sys.Random } fails { voice.codec.Refused } {
+    let .Some(mode) = g.mode else { fail voice.codec.refused("the session was described before it was ready") }
+    if words(d, "mode")? != voice.transport.mode_name(mode) { fail voice.codec.refused("the voice server chose another encryption") }
+    let key: Vec<u8> = []
+    for b in items(d, "secret_key")? {
+        let n = b.as_u64() ?? 256
+        if n > 255 { fail wrong("secret_key") }
+        key.push(n.to_u8())
+    }
+    g.stream = .Some(voice.transport.stream(mode, key, g.ssrc)?)
+    let version = if d.get_view("dave_protocol_version").is_some() { whole(d, "dave_protocol_version")? } else { 0 }
+    let out: Vec<Do> = [speaking(g), deaf()]
+    for x in carry(voice.dave.start(mut g.dave, version)?) { out.push(x.clone()) }
+    out
+}
+
+priv fn react(mut g: Gate, op: u64, d: std.json.Value, now: u64) -> Vec<Do> needs { std.sys.Random } fails { voice.codec.Refused } {
+    match op {
+        2 => ready(mut g, d)?,
+        4 => described(mut g, d)?,
+        6 => {
+            if g.beat_sent is .Some(at) { g.ping = (now - at).to_i64() }
+            g.beat_sent = .None
+            []
+        },
+        8 => {
+            // The interval may come as a fraction.
+            let every = field(d, "heartbeat_interval")?.as_f64() ?? 0.0
+            if !(every >= 1.0 && every <= 3_600_000.0) { fail wrong("heartbeat_interval") }
+            g.beat_ms = every.to_u64()
+            g.next_beat = .Some(now)
+            []
+        },
+        11 => {
+            let users: Vec<u64> = []
+            for u in items(d, "user_ids")? { users.push(user(u.as_str() ?? "")?) }
+            voice.dave.connected(mut g.dave, users)
+            []
+        },
+        13 => {
+            voice.dave.disconnected(mut g.dave, user(words(d, "user_id")?)?)
+            []
+        },
+        21 => carry(voice.dave.prepare_transition(mut g.dave, whole(d, "protocol_version")?, whole(d, "transition_id")?)?),
+        22 => {
+            voice.dave.execute(mut g.dave, whole(d, "transition_id")?)?
+            []
+        },
+        24 => carry(voice.dave.prepare_epoch(mut g.dave, whole(d, "protocol_version")?, whole(d, "epoch")?)?),
+        // Others tell about other users' devices and video.
+        _ => [],
+    }
+}
+
+/// Takes in a text message. Only a broken basic exchange fails; other trouble is noted.
+pub fn on_text(mut g: Gate, raw: str, now: u64) -> Vec<Do> needs { std.sys.Random } fails { voice.codec.Refused } {
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail voice.codec.refused("the voice gateway sent no JSON") }
+    if v.get_view("seq") is .Some(s) { g.seq = s.as_i64() ?? g.seq }
+    let op = whole(v, "op")?
+    let d: std.json.Value = if v.get_view("d") is .Some(x) { x.to_owned() } else { .Null }
+    let got = try react(mut g, op, d, now)
+    settle(op, got)?
+}
+
+/// Failures of the basic exchange end the call; those of the encryption group do not, because the
+/// gateway repairs it.
+priv fn settle(op: u64, move got: Result<Vec<Do>, voice.codec.Refused>) -> Vec<Do> fails { voice.codec.Refused } {
+    match move got {
+        .Ok(out) => out,
+        .Err(e) => {
+            if op == 2 || op == 4 || op == 8 { fail e }
+            [.Note { why: "voice opcode $op: ${e.why}" }]
+        },
+    }
+}
+
+/// Takes in a binary message: two bytes of number, one of opcode, then the content.
+pub fn on_binary(mut g: Gate, bytes: [u8]) -> Vec<Do> needs { std.sys.Random } {
+    if bytes.len < 3 { return [.Note { why: "a binary voice message is too short" }] }
+    g.seq = (bytes[0].to_i64() << 8) | bytes[1].to_i64()
+    let op = bytes[2].to_u64()
+    let content = bytes[3..bytes.len].to_vec()
+    let got = try group_change(mut g, op, content)
+    match move got {
+        .Ok(answers) => carry(answers),
+        .Err(e) => [.Note { why: "voice opcode $op: ${e.why}" }],
+    }
+}
+
+priv fn group_change(mut g: Gate, op: u64, content: Vec<u8>) -> Vec<voice.dave.Answer> needs { std.sys.Random } fails { voice.codec.Refused } {
+    match op {
+        25 => {
+            voice.dave.external_sender(mut g.dave, content)?
+            []
+        },
+        27 => voice.dave.proposals(mut g.dave, content)?,
+        29 => voice.dave.commit(mut g.dave, content)?,
+        30 => voice.dave.welcome(mut g.dave, content)?,
+        _ => [],
+    }
+}
+
+/// The heartbeat, when it is due.
+pub fn tick(mut g: Gate, now: u64) -> Option<Do> {
+    let .Some(at) = g.next_beat else { return .None }
+    if now < at { return .None }
+    g.next_beat = .Some(now + g.beat_ms)
+    g.beat_sent = .Some(now)
+    let d = std.json.object()
+    d.push("t", std.json.Value.from_u64(now))
+    d.push("seq_ack", std.json.Value.from_i64(g.seq))
+    .Some(message(3, move d))
+}
+
+/// Whether the last heartbeat went unanswered for a whole interval.
+pub fn is_silent(g: Gate, now: u64) -> bool {
+    g.beat_sent is .Some(at) && g.beat_ms > 0 && now >= at + g.beat_ms - 1
+}
+
+/// The UDP packet for an Opus packet; nothing while the call cannot carry it yet.
+pub fn audio(mut g: Gate, opus: [u8], samples: u64) -> Option<Vec<u8>> fails { voice.codec.Refused } {
+    let .Some(stream) = std.mem.take(mut g.stream) else { return .None }
+    let frame = try voice.dave.seal(mut g.dave, opus)
+    let sealed: Result<Option<Vec<u8>>, voice.codec.Refused> = match move frame {
+        .Ok(.Some(f)) => try { .Some(voice.transport.packet(mut stream, f, samples)?) },
+        .Ok(.None) => .Ok(.None),
+        .Err(e) => .Err(e),
+    }
+    g.stream = .Some(stream)
+    match move sealed {
+        .Ok(out) => out,
+        .Err(e) => fail e,
+    }
+}

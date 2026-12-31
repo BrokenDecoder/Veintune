@@ -1,0 +1,135 @@
+namespace music.download_tests
+
+const URL: str = "https://example.test/a"
+
+priv fn song() -> music.Song { music.Song { title: "T", author: "", length_ms: 0, url: URL } }
+
+priv fn headers(all: Vec<(str, str)>) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    for (name, value) in all { h.append(name, value)? }
+    h
+}
+
+/// Answers requests in turn: each route serves its own address, to which the first one leads.
+priv fn route(url: str, move reply: http.StubReply) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Url { url: url.clone() }, reply: move reply })
+}
+
+/// Fetches the song and answers with the file, or what went wrong. After each piece `turn` may change the routes.
+priv fn fetched(turn: |music.download.Progress| -> bool) -> std.Result<Vec<u8>, str>
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path = "${std.test.TempDir.path(dir)}/song"
+    match try music.download.run(song(), path, turn) {
+        .Ok(_) => .Ok(std.sys.Fs.read(path)?),
+        .Err(e) => .Err(e.why.clone()),
+    }
+}
+
+const TAG: str = "\"v1\""
+
+test "a_broken_download_goes_on_where_it_stopped" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        route(URL, .BodyErr { status: 200, headers: headers([("Content-Length", "6"), ("ETag", TAG)])?, prefix: [1, 2, 3], kind: .BodyRead { detail: "cut" } })
+        let got = fetched(|p| {
+            if p.arrived == 3 {
+                http.ClientStubCtrl.clear_routes()
+                route(URL, .Ok { status: 206, headers: headers([("Content-Range", "bytes 3-5/6"), ("ETag", TAG)]) ?? http.ClientHeaders.new(), body: [4, 5, 6] })
+            }
+            true
+        })?
+        assert got == .Ok([1, 2, 3, 4, 5, 6])
+        let asked = http.ClientStubCtrl.requests()
+        assert asked[1].headers.get("Range") == .Some("bytes=3-") && asked[1].headers.get("If-Range") == .Some(TAG)
+        assert asked[0].headers.get("Range").is_none() && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a_song_that_changed_is_fetched_anew" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        route(URL, .BodyErr { status: 200, headers: headers([("Content-Length", "6"), ("ETag", TAG)])?, prefix: [1, 2, 3], kind: .BodyRead { detail: "cut" } })
+        let got = fetched(|p| {
+            if p.arrived == 3 && p.total == 6 {
+                http.ClientStubCtrl.clear_routes()
+                route(URL, .Ok { status: 200, headers: headers([("Content-Length", "2"), ("ETag", "\"v2\"")]) ?? http.ClientHeaders.new(), body: [8, 9] })
+            }
+            true
+        })?
+        assert got == .Ok([8, 9])
+    }
+}
+
+test "a_server_without_ranges_sends_the_start_again" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        route(URL, .BodyErr { status: 200, headers: headers([("Content-Length", "4"), ("ETag", TAG)])?, prefix: [1, 2], kind: .BodyRead { detail: "cut" } })
+        let got = fetched(|p| {
+            if p.arrived == 2 {
+                http.ClientStubCtrl.clear_routes()
+                route(URL, .Ok { status: 200, headers: headers([("Content-Length", "4"), ("ETag", TAG)]) ?? http.ClientHeaders.new(), body: [1, 2, 3, 4] })
+            }
+            true
+        })?
+        assert got == .Ok([1, 2, 3, 4])
+    }
+}
+
+test "a_song_is_followed_to_where_it_is_kept" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        route(URL, .Ok { status: 302, headers: headers([("Location", "https://other.test/b?sign=1")])? })
+        route("https://other.test/b?sign=1", .Ok { status: 307, headers: headers([("Location", "/c.mp3")])? })
+        route("https://other.test/c.mp3", .Ok { status: 200, body: [1, 2, 3] })
+        assert fetched(|_| true)? == .Ok([1, 2, 3])
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a_circle_of_addresses_ends" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Any, reply: .Ok { status: 302, headers: headers([("Location", "/again")])? } })
+        assert fetched(|_| true)?.is_err() && http.ClientStubCtrl.request_count() == 5
+    }
+}
+
+test "a_message_or_a_refusal_is_no_song" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        route(URL, .Ok { status: 200, headers: headers([("Content-Type", "application/json")])?, body: [1] })
+        assert fetched(|_| true)?.is_err()
+        http.ClientStubCtrl.clear_routes()
+        route(URL, .Ok { status: 403 })
+        assert fetched(|_| true)?.is_err() && http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "nobody_has_to_wait_for_a_song_that_is_no_longer_wanted" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(2)) } {
+        route(URL, .Ok { status: 200, body: [1, 2, 3, 4, 5, 6] })
+        assert fetched(|p| p.arrived < 4)? == .Ok([1, 2, 3, 4])
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a_station_is_connected_to_again" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        route(URL, .Ok { status: 200, body: [7, 7, 7] })
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${std.test.TempDir.path(dir)}/station"
+        music.download.listen("S", URL, path, |p| p.arrived < 6)?
+        assert std.sys.Fs.read(path)? == [7, 7, 7, 7, 7, 7]
+        assert http.ClientStubCtrl.requests()[1].headers.get("Range").is_none()
+    }
+}
+
+test "parts_are_read_from_their_header" {
+    assert music.download.range_of("bytes 100-199/6556160") == .Some((100, 6_556_160))
+    assert music.download.range_of("bytes 0-1/*") == .Some((0, 0))
+    for bad in ["", "bytes */5", "bytes 5", "items 1-2/3", "bytes 1-2/99999999999999999999999"] { assert music.download.range_of(bad).is_none() }
+}
+
+test "a_cover_before_the_sound_is_counted" {
+    assert music.download.head([73, 68, 51, 4, 0, 0, 0, 0, 2, 1]) == 267
+    assert music.download.head([102, 76, 97, 67, 0, 0, 0, 2, 9, 9, 134, 0, 1, 0]) == 270
+    assert music.download.head([102, 76, 97, 67, 6, 16, 0, 0, 1, 1]) == 1_048_584
+    assert music.download.head([255, 251, 0, 0, 0, 0, 0, 0, 0, 0]) == 0 && music.download.head([]) == 0
+}

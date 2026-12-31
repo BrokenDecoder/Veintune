@@ -1,0 +1,131 @@
+/// `bloodlink play WORDS...`: finds a song on YouTube and plays it on this computer.
+namespace bloodlink_cli
+
+const RESULTS: u64 = 10
+const FULL: u64 = 100
+const USAGE: str = """
+    usage: bloodlink play WORDS...           finds a song on YouTube and plays it
+           bloodlink play ADDRESS            plays a YouTube video
+           bloodlink play audius:WORDS...    a whole song from Audius
+           bloodlink play archive:WORDS...   a freely licensed recording or album from the Internet Archive
+           bloodlink play commons:WORDS...   a freely licensed recording from Wikimedia Commons
+           bloodlink play FILE               a file: Opus, MP3, AAC, FLAC, ALAC, WAV or WMA
+           bloodlink search WORDS...         lists what it finds; audius:, archive: and commons: work here too
+
+    keys:  space pauses, left and right jump 10 seconds, up and down set the volume, q quits
+    """
+
+priv struct Bad { why: str }
+
+/// What asks YouTube: this program itself, started as `bloodlink youtube`, so that sound is fetched
+/// while it plays. BLOODLINK_YTDLP can name yt-dlp instead, its arguments separated by `;`.
+priv fn tool() -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Bad } {
+    if std.sys.Env.var_non_empty("BLOODLINK_YTDLP") is .Some(other) { return other.split(";") }
+    let here = std.sys.Process.self_path() catch { e => fail Bad { why: "cannot find this program: $e" } }
+    [here, "youtube"]
+}
+
+/// Runs the tool for a listing.
+priv fn list(line: Vec<str>) -> Vec<voice.youtube.Video> needs { std.sys.Process } fails { Bad } {
+    let cmd = std.sys.command(line[0])
+    for i in 1..line.len() { std.sys.arg(mut cmd, line[i]) }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail Bad { why: "cannot run ${line[0]}: $e" },
+    }
+    let page = try voice.youtube.read_page(out.stdout)
+    let .Ok(found) = page else {
+        let said = out.stderr.trim().lines()
+        fail Bad { why: if said.is_empty() { "YouTube found nothing" } else { said[said.len() - 1].clone() } }
+    }
+    found.videos.clone()
+}
+
+priv fn title(v: voice.youtube.Video) -> str { "${v.title} - ${v.author} (${bloodlink.pick.clock(v.length_ms)})" }
+
+priv fn say(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(what) }
+
+priv fn search(words: str) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Bad, music.Trouble } {
+    if bloodlink.store.read(words) is .Some(wanted) {
+        for line in bloodlink.store.list(wanted, RESULTS)? { say(line) }
+        return
+    }
+    for v in list(voice.youtube.search_line(tool()?, words, RESULTS))? { say("${title(v)}  ${voice.youtube.watch_url(v.id)}") }
+}
+
+/// What the words on the command line stand for, and how long it plays.
+priv fn resolve(words: str) -> (bloodlink.supply.What, u64) needs { speaker.Windows, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Bad, speaker.Trouble } {
+    if std.sys.Fs.exists(words) ?? false {
+        say(words)
+        return bloodlink.supply.file(words)?
+    }
+    let is_url = voice.youtube.is_url(words)
+    if !is_url { say("searching for $words") }
+    let line = if is_url { voice.youtube.page_line(tool()?, words) } else { voice.youtube.search_line(tool()?, words, RESULTS) }
+    let .Some(v) = bloodlink.pick.song(list(line)?) else { fail Bad { why: "nothing found for $words" } }
+    say(title(v))
+    (.Opus { source: .Program { line: voice.youtube.stream_line(tool()?, v.id) } }, v.length_ms)
+}
+
+/// Fetches the songs that were found, one after the other, and plays them.
+priv fn play_from_store(wanted: bloodlink.store.Wanted) needs { http.Client, speaker.Windows, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Bad, music.Trouble, voice.codec.Refused, speaker.Trouble } {
+    say("searching for ${wanted.words}")
+    let songs = bloodlink.store.find(wanted, RESULTS)?
+    if songs.is_empty() { fail Bad { why: "nothing found for ${wanted.words}" } }
+    for s in songs { if !play_song(s)? { return } }
+}
+
+/// `false` when the listener wants no more.
+priv fn play_song(song: music.Song) -> bool needs { http.Client, speaker.Windows, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Bad, music.Trouble, voice.codec.Refused, speaker.Trouble } {
+    say("${bloodlink.store.title(song)}\nfetching it")
+    let path = bloodlink.store.save(std.sys.temp_dir(), song)?
+    defer std.sys.Fs.remove(path) ?? ()
+    let (what, length_ms) = bloodlink.supply.file(path)?
+    hear(what, length_ms)?
+}
+
+priv fn play(words: str) needs { http.Client, speaker.Windows, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Bad, music.Trouble, voice.codec.Refused, speaker.Trouble } {
+    if bloodlink.store.read(words) is .Some(wanted) { return play_from_store(wanted)? }
+    let (what, length_ms) = resolve(words)?
+    let _ = hear(what, length_ms)?
+}
+
+/// `false` when the listener stopped it.
+priv fn hear(what: bloodlink.supply.What, length_ms: u64) -> bool needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Bad, voice.codec.Refused, speaker.Trouble } {
+    match bloodlink.player.play(what, length_ms, FULL)? {
+        .Finished { played_ms } => {
+            say("\nfinished after ${bloodlink.pick.clock(played_ms)}")
+            true
+        },
+        .Cut { played_ms, why } => fail Bad { why: "the song was cut off after ${bloodlink.pick.clock(played_ms)}: $why" },
+        .Quit => {
+            say("\nstopped")
+            false
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, speaker.Native, speaker.Windows.Live, http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let args = std.os.args()
+        if args.len() > 1 && args[0] == "youtube" { return bloodlink.youtube_tool(args.slice(1, args.len())) }
+        if args.len() < 2 || (args[0] != "play" && args[0] != "search") {
+            say(USAGE)
+            return 2
+        }
+        let words = std.text.join(args.slice(1, args.len()), " ")
+        try {
+            if args[0] == "play" { play(words)? } else { search(words)? }
+            0
+        } catch {
+            Bad { why } => complain(why),
+            music.Trouble { why } => complain(why),
+            voice.codec.Refused { why } => complain(why),
+            speaker.Trouble { why } => complain(why),
+        }
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    say("\nbloodlink: $why")
+    1
+}

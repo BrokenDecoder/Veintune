@@ -1,0 +1,78 @@
+/// Prints what the filters answer, for `tools/sound/run.sh` to hold against Java.
+namespace sound
+
+const FRAMES: u64 = 2000
+
+/// The same made-up sound as in Reference.java.
+priv fn input() -> Vec<f32> {
+    let seed: u64 = 12345
+    let out: Vec<f32> = []
+    for _ in 0..FRAMES * 2 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        out.push(((seed / 65536).to_i64() - 16384).to_f64().to_f32() / 16384.0)
+    }
+    out
+}
+
+priv fn show(mut out: Vec<str>, name: str, pcm: Vec<f32>) {
+    for x in pcm { out.push("$name ${x.to_bits()}") }
+}
+
+/// Every line, in the order Java prints them.
+priv fn lines() -> Vec<str> {
+    let out: Vec<str> = []
+    let gains: Vec<f32> = [(i.to_i64() - 5).to_f64().to_f32() * 0.05 for i in 0..15]
+    let p = input()
+    let e = sound.equalizer.create(gains)
+    sound.equalizer.apply(mut e, mut p)
+    show(mut out, "equalizer", p)
+    let percents: Vec<i64> = [0, 1, 37, 99, 100, 101, 150, 151, 250, 390]
+    for percent in percents {
+        let s: Vec<i16> = [(i.to_i64() * 32 - 32768).to_i16() for i in 0..2048]
+        sound.volume.apply(mut s, percent)
+        for x in s { out.push("pcm$percent $x") }
+    }
+    effects(mut out)
+    out
+}
+
+priv fn effects(mut out: Vec<str>) {
+    let p = input()
+    sound.effects.volume(mut p, 0.5)
+    show(mut out, "volume1", p)
+    p = input()
+    sound.effects.volume(mut p, 1.8)
+    show(mut out, "volume2", p)
+    p = input()
+    sound.effects.distort(mut p, sound.effects.Distortion {
+        sin_offset: 0.2, sin_scale: 1.1, cos_offset: 0.3, cos_scale: 0.9, tan_offset: 0.1, tan_scale: 0.8, offset: 0.1, scale: 1.3,
+    })
+    show(mut out, "distortion", p)
+    p = input()
+    sound.effects.mix(mut p, sound.effects.Mix { left_to_left: 0.7, left_to_right: 0.2, right_to_left: 0.4, right_to_right: 0.9 })
+    show(mut out, "mix", p)
+    p = input()
+    let l = sound.effects.low_pass(20.0)
+    sound.effects.smooth(mut l, mut p)
+    show(mut out, "lowpass", p)
+    p = input()
+    let t = sound.effects.tremolo(7.3, 0.6)
+    sound.effects.tremble(mut t, mut p)
+    show(mut out, "tremolo", p)
+    p = input()
+    let r = sound.effects.rotation(0.2)
+    sound.effects.rotate(mut r, mut p)
+    show(mut out, "rotation", p)
+    p = input()
+    let k = sound.effects.karaoke(sound.effects.KaraokeSettings { level: 0.9, mono_level: 0.8, band: 250.0, width: 90.0 })
+    sound.effects.remove_voice(mut k, mut p)
+    show(mut out, "karaoke", p)
+    p = input()
+    let v = sound.effects.vibrato(5.5, 0.7)
+    sound.effects.waver(mut v, mut p)
+    show(mut out, "vibrato", p)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.text.join(lines(), "\n")}\n")?
+}

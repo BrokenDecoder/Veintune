@@ -1,0 +1,171 @@
+/// The half of Opus that carries speech, back to sound (RFC 6716, section 4.2). Always gives two channels at 48 kHz.
+namespace opus.speech
+
+/// Over how many milliseconds the two channels pass from one prediction to the next.
+const TURN_MS: u64 = 8
+
+pub struct Decoder {
+    priv tracks: Vec<opus.voice_track.Track>
+    priv channels: u64
+    priv predict: [i64; 2]
+    priv middle: [i64; 2]
+    priv side: [i64; 2]
+    priv only_middle: bool
+}
+
+pub fn create() -> Decoder {
+    Decoder {
+        tracks: [opus.voice_track.create(), opus.voice_track.create()], channels: 0,
+        predict: [0, 0], middle: [0, 0], side: [0, 0], only_middle: false,
+    }
+}
+
+priv fn take(mut c: opus.range.Coder, table: [u8]) -> u64 { opus.range.symbol(mut c, 0, table, 8) }
+
+/// How far each channel can be told from the other.
+priv fn read_predict(mut c: opus.range.Coder) -> [i64; 2] {
+    let joint = take(mut c, opus.silk_tables.STEREO_JOINT)
+    let highs: [u64; 2] = [joint / 5, joint % 5]
+    let out: [i64; 2] = [0, 0]
+    for n in 0..2 {
+        let at = take(mut c, opus.silk_tables.UNIFORM3) + 3 * highs[n]
+        let part = take(mut c, opus.silk_tables.UNIFORM5).to_i64()
+        let low = opus.silk_tables.STEREO_LEVELS[at]
+        out[n] = low + opus.fixed.mulwb(opus.silk_tables.STEREO_LEVELS[at + 1] - low, 6554) * (2 * part + 1)
+    }
+    [out[0] - out[1], out[1]]
+}
+
+/// What a packet says first: which frames of each channel have a voice, and which come with a copy of an older one.
+priv struct Flags { active: Vec<bool>, copies: Vec<bool> }
+
+priv fn read_flags(mut c: opus.range.Coder, channels: u64, frames: u64) -> Vec<Flags> {
+    let out: Vec<Flags> = []
+    let any: Vec<bool> = []
+    for _ in 0..channels {
+        let active: Vec<bool> = []
+        for _ in 0..frames { active.push(opus.range.bit(mut c, false, 1)) }
+        any.push(opus.range.bit(mut c, false, 1))
+        out.push(Flags { active, copies: Vec.filled(frames, false) })
+    }
+    for n in 0..channels {
+        if !any[n] { continue }
+        let set = match frames {
+            1 => 1,
+            2 => take(mut c, opus.silk_tables.COPIES_2) + 1,
+            _ => take(mut c, opus.silk_tables.COPIES_3) + 1,
+        }
+        for i in 0..frames { out[n].copies[i] = set >> i & 1 == 1 }
+    }
+    out
+}
+
+/// Reads past the copies of older frames, which only help when a packet was lost.
+priv fn skip_copies(mut d: Decoder, mut c: opus.range.Coder, flags: Vec<Flags>, s: opus.speech_notes.Size) {
+    for i in 0..flags[0].copies.len() {
+        for n in 0..flags.len() {
+            if !flags[n].copies[i] { continue }
+            if flags.len() == 2 && n == 0 {
+                read_predict(mut c)
+                if !flags[1].copies[i] { take(mut c, opus.silk_tables.MID_ONLY) }
+            }
+            let leans: opus.speech_notes.Leans = if i > 0 && flags[n].copies[i - 1] { .Yes } else { .No }
+            let notes = opus.speech_notes.read(mut c, mut d.tracks[n].before, s, true, leans)
+            opus.speech_notes.pulses(mut c, notes, opus.speech_notes.length(s))
+        }
+    }
+}
+
+/// Makes the channels ready. Tells whether the right one must fade out of an older stereo sound.
+priv fn prepare(mut d: Decoder, channels: u64, s: opus.speech_notes.Size) -> bool {
+    if channels > d.channels { d.tracks[1] = opus.voice_track.create() }
+    let narrowed = channels == 1 && d.channels == 2 && opus.voice_track.khz(d.tracks[0]) == s.khz
+    for n in 0..channels { opus.voice_track.resize(mut d.tracks[n], s) }
+    if channels == 2 && d.channels == 1 {
+        d.predict = [0, 0]
+        d.side = [0, 0]
+        d.tracks[1].up = d.tracks[0].up.clone()
+    }
+    d.channels = channels
+    narrowed
+}
+
+/// Decodes one packet's worth of speech, `ms` long. Gives whole numbers of 16 bits, two for each sample.
+pub fn decode(mut d: Decoder, mut c: opus.range.Coder, channels: u64, khz: u64, ms: u64) -> Vec<i64> {
+    let s = opus.speech_notes.Size { khz, parts: if ms == 10 { 2 } else { 4 } }
+    let frames = if ms <= 20 { 1 } else { ms / 20 }
+    let narrowed = prepare(mut d, channels, s)
+    let flags = read_flags(mut c, channels, frames)
+    skip_copies(mut d, mut c, flags, s)
+    let out: Vec<i64> = Vec.with_capacity(96 * ms)
+    for i in 0..frames { frame(mut d, mut c, flags, i, s, narrowed && i == 0, mut out) }
+    out
+}
+
+priv fn frame(mut d: Decoder, mut c: opus.range.Coder, flags: Vec<Flags>, i: u64, s: opus.speech_notes.Size, narrowed: bool, mut out: Vec<i64>) {
+    let stereo = flags.len() == 2
+    let predict: [i64; 2] = [0, 0]
+    let only_middle = false
+    if stereo {
+        predict = read_predict(mut c)
+        only_middle = !flags[1].active[i] && take(mut c, opus.silk_tables.MID_ONLY) == 1
+        if !only_middle && d.only_middle { opus.voice_track.forget(mut d.tracks[1]) }
+    }
+    let leans: opus.speech_notes.Leans = if i == 0 { .No } else { .Yes }
+    let middle = joined(d.middle, opus.voice_track.decode(mut d.tracks[0], mut c, flags[0].active[i], leans))
+    let size = opus.speech_notes.length(s)
+    d.middle = [middle[size], middle[size + 1]]
+    if !stereo {
+        let left = opus.upsample.run(mut d.tracks[0].up, middle[1..size + 1])
+        let right = if narrowed { opus.upsample.run(mut d.tracks[1].up, middle[1..size + 1]) } else { left.clone() }
+        interleave(mut out, left, right)
+        d.only_middle = false
+        return
+    }
+    let side_leans: opus.speech_notes.Leans = if i == 0 { .No } else if d.only_middle { .NoScale } else { .Yes }
+    let raw = if only_middle { Vec.filled(size, 0) } else { opus.voice_track.decode(mut d.tracks[1], mut c, flags[1].active[i], side_leans) }
+    let side = joined(d.side, raw)
+    d.side = [side[size], side[size + 1]]
+    d.only_middle = only_middle
+    unpredict(mut d, middle, mut side, predict, s.khz, size)
+    let left = [opus.fixed.fit16(middle[k + 1] + side[k + 1]) for k in 0..size]
+    let right = [opus.fixed.fit16(middle[k + 1] - side[k + 1]) for k in 0..size]
+    interleave(mut out, opus.upsample.run(mut d.tracks[0].up, left), opus.upsample.run(mut d.tracks[1].up, right))
+}
+
+priv fn joined(before: [i64; 2], sound: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(sound.len() + 2)
+    out.push(before[0])
+    out.push(before[1])
+    for x in sound { out.push(x) }
+    out
+}
+
+priv fn interleave(mut out: Vec<i64>, left: Vec<i64>, right: Vec<i64>) {
+    for i in 0..left.len() {
+        out.push(left[i])
+        out.push(right[i])
+    }
+}
+
+/// Adds to the side channel what was foretold from the middle one.
+priv fn unpredict(mut d: Decoder, middle: Vec<i64>, mut side: Vec<i64>, next: [i64; 2], khz: u64, size: u64) {
+    let turn = TURN_MS * khz
+    let part = 65536 / turn.to_i64()
+    let step0 = opus.fixed.round(opus.fixed.wrap16(next[0] - d.predict[0]) * part, 16)
+    let step1 = opus.fixed.round(opus.fixed.wrap16(next[1] - d.predict[1]) * part, 16)
+    let (p0, p1) = (d.predict[0], d.predict[1])
+    for n in 0..size {
+        if n < turn {
+            p0 += step0
+            p1 += step1
+        } else {
+            p0 = next[0]
+            p1 = next[1]
+        }
+        let around = (middle[n] + middle[n + 2] + 2 * middle[n + 1]) << 9
+        let sum = (side[n + 1] << 8) + opus.fixed.mulwb(around, p0) + opus.fixed.mulwb(middle[n + 1] << 11, p1)
+        side[n + 1] = opus.fixed.fit16(opus.fixed.round(sum, 8))
+    }
+    d.predict = next
+}

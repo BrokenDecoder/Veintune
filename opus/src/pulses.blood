@@ -1,0 +1,201 @@
+/// The shape of a band as a number of pulses on a sphere (section 4.3.4).
+namespace opus.pulses
+
+const COLUMNS: u64 = 177
+const HALF_PI: f32 = 1.5707963
+pub const SPREAD_NONE: u64 = 0
+pub const SPREAD_NORMAL: u64 = 2
+pub const SPREAD_AGGRESSIVE: u64 = 3
+const SPREAD_BY: [f32; 4] = [0.0, 15.0, 10.0, 5.0]
+
+priv fn before(n: u64, k: u64) -> u64 {
+    if n < k { opus.celt_tables.PULSES[n * COLUMNS + k] } else { opus.celt_tables.PULSES[k * COLUMNS + n] }
+}
+
+/// Fills `out` with the pulses that number `index` stands for, and gives the sum of their squares.
+priv fn unpack(mut out: Vec<i64>, size: u64, count: u64, index: u64) -> i64 {
+    let i = index
+    let k = count
+    let square: i64 = 0
+    for at in 0..size - 2 {
+        let n = size - at
+        let p = before(n, k + 1)
+        let down = i >= p
+        if down { i -= p }
+        let had = k
+        let q = before(n, k)
+        while q > i {
+            k -= 1
+            q = before(n, k)
+        }
+        i -= q
+        let v = (had - k).to_i64()
+        out[at] = if down { 0 - v } else { v }
+        square += v * v
+    }
+    let p = 2 * k + 1
+    let down = i >= p
+    if down { i -= p }
+    let had = k
+    k = (i + 1) >> 1
+    if k > 0 { i -= 2 * k - 1 }
+    let v = (had - k).to_i64()
+    out[size - 2] = if down { 0 - v } else { v }
+    let last = k.to_i64()
+    out[size - 1] = if i > 0 { 0 - last } else { last }
+    square + v * v + last * last
+}
+
+priv fn pack(y: Vec<i64>, size: u64) -> u64 {
+    let i: u64 = if y[size - 1] < 0 { 1 } else { 0 }
+    let k = std.i64.abs(y[size - 1]).to_u64()
+    for back in 2..=size {
+        let j = size - back
+        i += before(back, k)
+        k += std.i64.abs(y[j]).to_u64()
+        if y[j] < 0 { i += before(back, k + 1) }
+    }
+    i
+}
+
+priv fn turn(mut x: Vec<f32>, at: u64, len: u64, stride: u64, c: f32, s: f32) {
+    for i in at..at + len - stride {
+        let a = x[i]
+        let b = x[i + stride]
+        x[i + stride] = c * b + s * a
+        x[i] = c * a - s * b
+    }
+    if len < 2 * stride + 1 { return }
+    for back in 0..len - 2 * stride {
+        let i = at + len - 2 * stride - 1 - back
+        let a = x[i]
+        let b = x[i + stride]
+        x[i + stride] = c * b + s * a
+        x[i] = c * a - s * b
+    }
+}
+
+/// Spreads the pulses out, or gathers them again when `gather`.
+priv fn rotate(mut x: Vec<f32>, at: u64, size: u64, gather: bool, blocks: u64, count: u64, spread: u64) {
+    if 2 * count >= size || spread == SPREAD_NONE { return }
+    let n = size.to_f64().to_f32()
+    let gain = n / (n + SPREAD_BY[spread] * count.to_f64().to_f32())
+    let theta = 0.5 * gain * gain
+    let c = std.f32.cos(HALF_PI * theta)
+    let s = std.f32.cos(HALF_PI * (1.0 - theta))
+    let far: u64 = 0
+    if size >= 8 * blocks {
+        far = 1
+        while (far * far + far) * blocks + (blocks >> 2) < size { far += 1 }
+    }
+    let len = size / blocks
+    for b in 0..blocks {
+        let from = at + b * len
+        if gather {
+            turn(mut x, from, len, 1, c, 0.0 - s)
+            if far > 0 { turn(mut x, from, len, far, s, 0.0 - c) }
+        } else {
+            if far > 0 { turn(mut x, from, len, far, s, c) }
+            turn(mut x, from, len, 1, c, s)
+        }
+    }
+}
+
+/// One bit for each short block that got a pulse.
+priv fn touched(y: Vec<i64>, size: u64, blocks: u64) -> u64 {
+    if blocks <= 1 { return 1 }
+    let len = size / blocks
+    let mask: u64 = 0
+    for b in 0..blocks {
+        for j in b * len..(b + 1) * len {
+            if y[j] != 0 {
+                mask = mask | 1 << b
+                break
+            }
+        }
+    }
+    mask
+}
+
+pub struct Shape { pub size: u64, pub count: u64, pub blocks: u64, pub spread: u64 }
+
+pub fn read(mut c: opus.range.Coder, mut x: Vec<f32>, at: u64, s: Shape, gain: f32, mut y: Vec<i64>) -> u64 {
+    let index = opus.range.uint(mut c, 0, before(s.size, s.count) + before(s.size, s.count + 1))
+    let square = unpack(mut y, s.size, s.count, index)
+    let g = gain / std.f32.sqrt(square.to_f64().to_f32())
+    for j in 0..s.size { x[at + j] = g * y[j].to_f64().to_f32() }
+    rotate(mut x, at, s.size, false, s.blocks, s.count, s.spread)
+    touched(y, s.size, s.blocks)
+}
+
+/// Finds the pulses nearest to `x`, which is used up, and writes them.
+pub fn write(mut c: opus.range.Coder, mut x: Vec<f32>, at: u64, s: Shape, mut y: Vec<i64>, mut twice: Vec<f32>) -> u64 {
+    rotate(mut x, at, s.size, true, s.blocks, s.count, s.spread)
+    search(mut x, at, s, mut y, mut twice)
+    opus.range.uint(mut c, pack(y, s.size), before(s.size, s.count) + before(s.size, s.count + 1))
+    touched(y, s.size, s.blocks)
+}
+
+priv fn search(mut x: Vec<f32>, at: u64, s: Shape, mut y: Vec<i64>, mut twice: Vec<f32>) {
+    let down: Vec<bool> = Vec.with_capacity(s.size)
+    let sum: f32 = 0.0
+    for j in 0..s.size {
+        down.push(x[at + j] < 0.0)
+        x[at + j] = std.f32.abs(x[at + j])
+        sum += x[at + j]
+        y[j] = 0
+        twice[j] = 0.0
+    }
+    let left = s.count
+    let xy: f32 = 0.0
+    let yy: f32 = 0.0
+    if s.count > s.size >> 1 {
+        if !(sum > 1e-15 && sum < 64.0) {
+            x[at] = 1.0
+            for j in 1..s.size { x[at + j] = 0.0 }
+            sum = 1.0
+        }
+        let scale = (s.count.to_f64().to_f32() + 0.8) / sum
+        for j in 0..s.size {
+            let v = std.f32.floor(scale * x[at + j])
+            y[j] = v.to_i64()
+            yy += v * v
+            xy += x[at + j] * v
+            twice[j] = 2.0 * v
+            left -= v.to_u64()
+        }
+    }
+    if left > s.size + 3 {
+        y[0] = y[0] + left.to_i64()
+        left = 0
+    }
+    for _ in 0..left {
+        yy += 1.0
+        let best: u64 = 0
+        let best_num: f32 = -1.0
+        let best_den: f32 = 1.0
+        for j in 0..s.size {
+            let r = xy + x[at + j]
+            let den = yy + twice[j]
+            let num = r * r
+            if best_den * num > den * best_num {
+                best = j
+                best_num = num
+                best_den = den
+            }
+        }
+        xy += x[at + best]
+        yy += twice[best]
+        twice[best] = twice[best] + 2.0
+        y[best] = y[best] + 1
+    }
+    for j in 0..s.size { if down[j] { y[j] = 0 - y[j] } }
+}
+
+/// Makes the band as long as `gain`.
+pub fn level(mut x: Vec<f32>, at: u64, size: u64, gain: f32) {
+    let sum: f32 = 1e-15
+    for j in at..at + size { sum += x[j] * x[j] }
+    let g = gain / std.f32.sqrt(sum)
+    for j in at..at + size { x[j] = x[j] * g }
+}

@@ -1,0 +1,151 @@
+/// Recordings in the Internet Archive. Only those whose uploader names a licence are searched, as
+/// others are often there without their owner's consent.
+namespace music.archive
+
+const HOME: str = "https://archive.org"
+const WHOSE: str = "the Internet Archive"
+/// Songs of one entry that are looked at.
+const MOST_TRACKS: u64 = 200
+/// A FLAC that needs more bytes in a second than this is left for the MP3 beside it, as the Archive may not
+/// send it fast enough.
+const FAST_FLAC: u64 = 180_000
+
+/// One entry of the Archive, which holds one or more songs.
+pub struct Item { id: str, title: str, author: str }
+
+/// A song's file, and the recording that it and its other forms were made from.
+priv struct File { from: str, rank: u64, order: u64, song: music.Song }
+
+/// `words` without the signs that mean something in the Archive's search.
+fn plain(words: str) -> str {
+    let out = words.clone()
+    for sign in ["\\", "\"", "(", ")", "[", "]", "{", "}", ":", "^", "~", "*", "?", "+", "-", "!", "/", "&", "|"] { out = out.replace(sign, " ") }
+    // Written in small letters, AND, OR and NOT are ordinary words.
+    std.text.join([std.text.ascii_lower_str(w) for w in out.split(" ") if !w.is_empty()], " ")
+}
+
+fn read_items(answer: std.json.Value) -> Vec<Item> fails { music.Trouble } {
+    let .Some(inner) = answer.get_view("response") else { fail music.trouble("the answer of $WHOSE has no list in it") }
+    let .Some(docs) = inner.get_view("docs") else { fail music.trouble("the answer of $WHOSE has no list in it") }
+    let out: Vec<Item> = []
+    for i in 0..docs.len() {
+        let .Some(d) = docs.at_view(i) else { break }
+        let id = music.word(d, "identifier")
+        if !id.is_empty() { out.push(Item { id, title: music.word(d, "title"), author: music.word(d, "creator") }) }
+    }
+    out
+}
+
+/// `256.78` or `4:16` in milliseconds; 0 when it is neither.
+fn length(text: str) -> u64 {
+    let total: f64 = 0.0
+    for part in text.split(":") {
+        let n = std.num.parse_f64(part) catch { std.Malformed { .. } => return 0 }
+        if !(n >= 0.0 && n < 1000000.0) { return 0 }
+        total = total * 60.0 + n
+    }
+    if total >= 1000000.0 { return 0 }
+    (total * 1000.0 + 0.5).to_u64()
+}
+
+/// How good a form of a song is, the lowest being the best; nothing for what cannot be played.
+priv fn rank(kind: str, name: str, bytes: u64, length_ms: u64) -> Option<u64> {
+    let is_fast = length_ms > 0 && bytes / (length_ms / 1000 + 1) <= FAST_FLAC
+    match kind {
+        "flac" => .Some(if is_fast { 0 } else { 4 }),
+        "opus" => .Some(1),
+        "mp3" => .Some(if name.ends_with("_64kb.mp3") { 5 } else { 2 }),
+        "m4a" => .Some(3),
+        _ => .None,
+    }
+}
+
+/// The number that `3` or `3/12` starts with, and a high one when there is none.
+priv fn number(text: str) -> u64 {
+    let first = text.split("/")[0].trim().parse_u64() catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if first == 0 { std.u64.MAX } else { first }
+}
+
+priv fn read_file(f: std.json.Value, item: Item) -> Option<File> {
+    let name = music.word(f, "name")
+    let kind = music.tags.ending(name)
+    if music.word(f, "private") == "true" { return .None }
+    let length_ms = length(music.word(f, "length"))
+    let bytes = music.count(music.word(f, "size"))
+    let .Some(rank) = rank(kind, std.text.ascii_lower_str(name), bytes, length_ms) else { return .None }
+    let title = music.word(f, "title")
+    let author = music.word(f, "artist")
+    let original = music.word(f, "original")
+    let song = music.Song {
+        title, author: if author.is_empty() { item.author.clone() } else { author }, length_ms, url: address("${item.id}/$name"), bytes, kind, part: name.clone(),
+    }
+    .Some(File { from: if original.is_empty() { name } else { original }, rank, order: number(music.word(f, "track")), song })
+}
+
+/// A name for a song without a title, taken from its file.
+priv fn from_name(name: str) -> str {
+    let parts = name.split("/")
+    let last = parts[parts.len() - 1]
+    let end = last.len() - std.num.min(last.len(), music.tags.ending(last).len() + 1)
+    let stem = last[0..end].clone()
+    stem.replace("_", " ").clone()
+}
+
+/// The songs of an item, each in its best form, in the order of their numbers and else of the list.
+fn read_files(answer: std.json.Value, item: Item) -> Vec<music.Song> {
+    let .Some(files) = answer.get_view("result") else { return [] }
+    let best: Vec<File> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    for i in 0..files.len() {
+        let .Some(f) = files.at_view(i) else { break }
+        let .Some(file) = read_file(f, item) else { continue }
+        if at.get_cloned_str(file.from) is .Some(k) { best[k] = better(best[k], file) } else if best.len() < MOST_TRACKS {
+            at.insert(file.from.clone(), best.len())
+            best.push(file)
+        }
+    }
+    let is_alone = best.len() == 1
+    let out: Vec<music.Song> = []
+    for i in in_order(best) {
+        let s = best[i].song.clone()
+        if s.title.is_empty() { s.title = if is_alone && !item.title.is_empty() { item.title.clone() } else { from_name(s.part) } }
+        out.push(s)
+    }
+    out
+}
+
+/// The better of two forms, with what only the other one knows. The titles of the Archive's FLACs are often missing.
+priv fn better(a: File, b: File) -> File {
+    let (win, lose) = if b.rank < a.rank { (b.clone(), a.clone()) } else { (a.clone(), b.clone()) }
+    if win.song.title.is_empty() { win.song.title = lose.song.title.clone() }
+    if win.song.length_ms == 0 { win.song.length_ms = lose.song.length_ms }
+    win.order = std.num.min(win.order, lose.order)
+    win
+}
+
+priv fn in_order(files: Vec<File>) -> Vec<u64> {
+    let keys: Vec<(u64, u64)> = []
+    for i in 0..files.len() { keys.push((files[i].order, i)) }
+    keys.sort()
+    [k.1 for k in keys]
+}
+
+/// Items whose title has all of `words`, those fetched most often first.
+pub fn search(words: str, count: u64) -> Vec<Item> needs { http.Client } fails { music.Trouble } {
+    let asked = plain(words)
+    if asked.is_empty() { return [] }
+    let query = music.escaped("title:($asked) AND mediatype:audio AND licenseurl:[* TO *]")
+    let fields = "fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&sort%5B%5D=downloads+desc"
+    read_items(music.ask("$HOME/advancedsearch.php?q=$query&$fields&rows=$count&output=json", WHOSE)?)?
+}
+
+/// The address of an item's picture. `id` may also name a song in it.
+pub fn cover(id: str) -> str { "$HOME/services/img/${music.escaped(id.split("/")[0])}" }
+
+/// Where the file `ITEM/PATH` is.
+pub fn address(id: str) -> str { "$HOME/download/${std.text.join([music.escaped(part) for part in id.split("/")], "/")}" }
+
+/// All songs in an item.
+pub fn songs(item: Item) -> Vec<music.Song> needs { http.Client } fails { music.Trouble } {
+    read_files(music.ask("$HOME/metadata/${music.escaped(item.id)}/files", WHOSE)?, item)
+}

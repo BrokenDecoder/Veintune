@@ -1,0 +1,231 @@
+/// Looks songs up and fetches them on threads of its own, so that neither holds up the sound.
+namespace bloodlink.finder
+
+/// Songs that are looked at for one to stand in for another.
+const LOOKS: u64 = 10
+/// Entries of the Archive whose songs are looked at for that; each is a question of its own.
+const ENTRIES: u64 = 4
+/// As much of a file's start as is needed to know where its sound begins.
+const HEAD: u64 = 4_096
+
+/// Entries of the Archive have no length in a search, nor files: those are looked up when one is played.
+priv fn from_archive(i: music.archive.Item) -> bloodlink.engine.Song {
+    bloodlink.engine.Song { place: .Archive, id: i.id.clone(), title: i.title.clone(), artist: i.author.clone(), length_ms: 0, cover: music.archive.cover(i.id) }
+}
+
+/// One song of an entry; its id is `ENTRY/FILE`.
+priv fn part_of(entry: str, s: music.Song) -> bloodlink.engine.Song {
+    bloodlink.engine.Song { place: .Archive, id: "$entry/${s.part}", title: s.title.clone(), artist: s.author.clone(), length_ms: s.length_ms, cover: music.archive.cover(entry) }
+}
+
+/// Songs that are known by their address, or by what their source calls them.
+priv fn from_music(place: bloodlink.engine.Place, s: music.Song) -> bloodlink.engine.Song {
+    let id = if s.url.is_empty() { s.part.clone() } else { s.url.clone() }
+    bloodlink.engine.Song { place, id, title: s.title.clone(), artist: s.author.clone(), length_ms: s.length_ms, cover: s.cover.clone() }
+}
+
+priv fn from_youtube(v: voice.youtube.Video) -> bloodlink.engine.Song {
+    bloodlink.engine.Song { place: .YouTube, id: v.id.clone(), title: v.title.clone(), artist: v.author.clone(), length_ms: v.length_ms, cover: "https://i.ytimg.com/vi/${v.id}/hqdefault.jpg" }
+}
+
+/// What a search, or the address of a video or playlist, leads to. Live streams have no end and are left out.
+priv fn youtube_songs(words: str, count: u64) -> Vec<bloodlink.engine.Song> needs { http.Client } fails { music.Trouble } {
+    let target = if voice.youtube.is_url(words) { words.clone() } else { "ytsearch$count:$words" }
+    let text = youtube.tool.list(target) catch { youtube.page.Trouble { why, .. } => fail music.Trouble { why: why.clone() } }
+    let page = voice.youtube.read_page(text.encode()) catch { _ => fail music.Trouble { why: "YouTube's answer cannot be read" } }
+    [from_youtube(v) for v in page.videos if !v.is_live]
+}
+
+/// YouTube, or when it does not answer, Audius. A single song is not replaced here, as nobody could tell whether
+/// it is the right one.
+priv fn youtube_or_audius(words: str, count: u64) -> Vec<bloodlink.engine.Song> needs { http.Client } fails { music.Trouble } {
+    let found = try youtube_songs(words, count)
+    match found {
+        .Ok(songs) => songs.clone(),
+        .Err(e) => {
+            if count < 2 || voice.youtube.is_url(words) { fail e.clone() }
+            let others = music.audius.search(words, count) catch { music.Trouble { .. } => fail e.clone() }
+            if others.is_empty() { fail e.clone() }
+            [from_music(.Audius, s) for s in others]
+        },
+    }
+}
+
+/// A file as a song, named after the file.
+priv fn file_song(path: str) -> bloodlink.engine.Song needs { speaker.Windows, std.sys.Fs } fails { music.Trouble } {
+    let (_, length_ms) = bloodlink.supply.file(path) catch { speaker.Trouble { why } => fail music.Trouble { why: "$path: $why" } }
+    let name = std.path.file_name(path) catch { std.NotFound { .. } => path.clone() }
+    bloodlink.engine.Song { place: .File, id: path.clone(), title: name, artist: "", length_ms }
+}
+
+priv fn known(server: Option<music.subsonic.Server>) -> music.subsonic.Server fails { music.Trouble } {
+    let .Some(s) = server else { fail music.Trouble { why: "no music server is set up yet" } }
+    s.clone()
+}
+
+fn find(place: bloodlink.engine.Place, words: str, count: u64, server: Option<music.subsonic.Server>) -> Vec<bloodlink.engine.Song> needs { http.Client, speaker.Windows, std.sys.Fs } fails { music.Trouble } {
+    match place {
+        .YouTube => youtube_or_audius(words, count)?,
+        .Audius => [from_music(place, s) for s in music.audius.search(words, count)?],
+        .Archive => [from_archive(i) for i in music.archive.search(words, count)?],
+        .Commons => [from_music(place, s) for s in music.commons.search(words, count)?],
+        .Radio => [from_music(place, s) for s in music.radio.search(words, count)?],
+        .Server => [from_music(place, s) for s in music.subsonic.search(known(server)?, words, count)?],
+        .File => [file_song(words)?],
+    }
+}
+
+/// A song's file at an address.
+priv fn at(song: bloodlink.engine.Song, url: str, kind: str) -> music.Song {
+    music.Song { title: song.title.clone(), author: song.artist.clone(), length_ms: song.length_ms, url: url.clone(), kind: kind.clone() }
+}
+
+/// The file of a song. `parts` gets all songs when it stands for several.
+priv fn sound(song: bloodlink.engine.Song, server: Option<music.subsonic.Server>, mut parts: Vec<bloodlink.engine.Song>) -> music.Song needs { http.Client } fails { music.Trouble } {
+    match song.place {
+        .Archive => {
+            if song.id.contains("/") { return at(song, music.archive.address(song.id), music.tags.ending(song.id)) }
+            let all = music.archive.songs(music.archive.Item { id: song.id.clone(), title: song.title.clone(), author: song.artist.clone() })?
+            if all.is_empty() { fail music.Trouble { why: "there is no song in ${song.title}" } }
+            for s in all { parts.push(part_of(song.id, s)) }
+            all[0].clone()
+        },
+        .Audius => at(song, song.id, "mp3"),
+        .Commons => at(song, song.id, music.tags.ending(song.id)),
+        .Radio => at(song, music.radio.address(song.id)?, "mp3"),
+        .Server => {
+            let (kind, url) = music.subsonic.sound(known(server)?, song.id)
+            at(song, url, kind)
+        },
+        .YouTube | .File => fail music.Trouble { why: "${song.title} is not fetched this way" },
+    }
+}
+
+/// Another copy of the recording, from Audius or the Archive.
+fn stand_in(song: bloodlink.engine.Song) -> Option<(bloodlink.engine.Song, music.Song)> needs { http.Client } {
+    // A place that does not answer has no copy.
+    let words = std.text.join(music.same.words("${song.title} ${song.artist}"), " ")
+    for s in music.audius.search(words, LOOKS) ?? [] {
+        if music.same.is_same(song.title, song.artist, song.length_ms, s) { return .Some((from_music(.Audius, s), s.clone())) }
+    }
+    let items = music.archive.search(std.text.join(music.same.words(song.title), " "), ENTRIES) ?? []
+    for i in items {
+        for s in music.archive.songs(i) ?? [] {
+            if music.same.is_same(song.title, song.artist, song.length_ms, s) { return .Some((part_of(i.id, s), s.clone())) }
+        }
+    }
+    .None
+}
+
+/// Kinds that can be heard while they arrive.
+fn kind_of(ending: str) -> Option<speaker.Kind> {
+    match ending { "mp3" => .Some(.Mp3), "flac" => .Some(.Flac), _ => .None }
+}
+
+/// A file's first bytes that are not sound; 0 when that cannot be told.
+priv fn head_of(path: str) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return 0 }
+    let start = std.bytes.Bytes.new()
+    let read = try std.sys.Fs.read_at(fd, 0, HEAD, mut start)
+    std.sys.Fs.close_quiet(move fd)
+    if read.is_ok() { music.download.head((move start).into_vec()) } else { 0 }
+}
+
+/// What a fetching thread works with. A song is fetched for as long as `now` has its `run`.
+struct Bench { back: std.sync.Channel<bloodlink.engine.Fetched>, now: std.sync.Shared<std.sync.Mutex<bloodlink.engine.Now>>, folder: str }
+
+/// Whether the player still waits for this song.
+priv fn is_wanted(b: Bench, run: u64) -> bool { std.sync.Shared.with_mutex(b.now) { n => n.run } == run }
+
+/// Tells the player once that a file can be heard while it arrives, and answers whether it is still wanted.
+priv fn step(b: Bench, run: u64, s: music.Song, path: str, p: music.download.Progress, is_live: bool, as_song: Option<bloodlink.engine.Song>, mut told: bool) -> bool needs { std.sys.Fs } {
+    if !told && p.arrived >= HEAD {
+        told = true
+        if kind_of(s.kind) is .Some(kind) && (is_live || p.total > 0) {
+            let grown = bloodlink.engine.Grown { path: path.clone(), total: p.total, kind, head: head_of(path), length_ms: s.length_ms, is_live }
+            let _ = b.back.send(.Began { run, grown, stand_in: as_song.clone() })
+        }
+    }
+    is_wanted(b, run)
+}
+
+/// Fetches a song into a new file, and tells the player when the file is there and when it is done.
+priv fn bring(b: Bench, run: u64, s: music.Song, is_live: bool, as_song: Option<bloodlink.engine.Song>) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let path = "${b.folder}/bloodlink-${std.sys.Clock.now()}-$run.${if s.kind.is_empty() { "sound" } else { s.kind }}"
+    let _ = b.back.send(.Opened { run, path: path.clone() })
+    let told = false
+    let got: std.Result<(), music.Trouble> = try {
+        if is_live {
+            music.download.listen(s.title, s.url, path, |p| step(b, run, s, path, p, is_live, as_song, mut told))?
+        } else {
+            let _ = music.download.run(s, path, |p| step(b, run, s, path, p, is_live, as_song, mut told))?
+        }
+    }
+    let _ = b.back.send(.Ended { run, path, got, length_ms: s.length_ms, stand_in: as_song.clone() })
+}
+
+priv fn fetch(b: Bench, run: u64, serial: u64, song: bloodlink.engine.Song, server: Option<music.subsonic.Server>, news: std.sync.Channel<bloodlink.engine.News>) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let parts: Vec<bloodlink.engine.Song> = []
+    match try sound(song, server, mut parts) {
+        .Ok(s) => {
+            if !parts.is_empty() && is_wanted(b, run) { let _ = news.send(.Parts { serial, songs: parts.clone() }) }
+            bring(b, run, s, song.place == .Radio, .None)
+        },
+        .Err(e) => {
+            let _ = b.back.send(.Ended { run, path: "", got: .Err(e.clone()), length_ms: 0, stand_in: .None })
+        },
+    }
+}
+
+priv fn replace(b: Bench, run: u64, song: bloodlink.engine.Song) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if stand_in(song) is .Some((other, s)) { return bring(b, run, s, false, .Some(other)) }
+    let _ = b.back.send(.Ended { run, path: "", got: .Err(music.Trouble { why: "no other copy was found" }), length_ms: 0, stand_in: .None })
+}
+
+/// Whether a source is reached with a client that allows plain connections: many stations have no other, and
+/// neither do servers at home. Only the listener's own server may be in a private network.
+priv fn door(place: bloodlink.engine.Place, setup: bloodlink.engine.Setup) -> Option<http.ClientFetchConfig> {
+    if !setup.own_clients { return .None }
+    match place {
+        .Radio => .Some(http.ClientFetchConfig { allow_http: true }),
+        .Server => .Some(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        _ => .None,
+    }
+}
+
+priv fn place_of(j: bloodlink.engine.Job) -> bloodlink.engine.Place {
+    match j {
+        .Find { place, .. } => place,
+        .Fetch { song, .. } | .Replace { song, .. } => song.place,
+        .Check { .. } => .Server,
+    }
+}
+
+priv fn do_job(j: bloodlink.engine.Job, b: Bench, news: std.sync.Channel<bloodlink.engine.News>) needs { http.Client, speaker.Windows, std.sys.Fs, std.sys.Clock } {
+    match j {
+        .Find { ask, place, words, count, server } => {
+            let told: bloodlink.engine.News = try { .Found { ask, songs: find(place, words, count, server)? } } catch {
+                music.Trouble { why } => .NotFound { ask, why: why.clone() },
+            }
+            let _ = news.send(told)
+        },
+        .Fetch { run, serial, song, server } => fetch(b, run, serial, song, server, news),
+        .Replace { run, song } => replace(b, run, song),
+        .Check { server } => {
+            let why = try { music.subsonic.check(server)?; Option<str>.None } catch { music.Trouble { why } => .Some(why.clone()) }
+            let _ = news.send(.Server { why })
+        },
+    }
+}
+
+/// Answers questions until there are no more; meant to be forked, more than once if you like.
+fn work(jobs: std.sync.Channel<bloodlink.engine.Job>, b: Bench, news: std.sync.Channel<bloodlink.engine.News>, setup: bloodlink.engine.Setup)
+    needs { http.Client, speaker.Windows, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        match door(place_of(job), setup) {
+            .Some(config) => provide { http.ClientFetch(config) } { do_job(job, b, news) },
+            .None => do_job(job, b, news),
+        }
+    }
+}

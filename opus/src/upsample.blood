@@ -1,0 +1,76 @@
+/// Speech at 8, 12 or 16 kHz to 48 kHz, as libopus does it.
+namespace opus.upsample
+
+const KEPT: u64 = 8
+const EVEN: [i64; 3] = [1746, 14986, -26453]
+const ODD: [i64; 3] = [6854, 25769, -9994]
+
+pub struct Upsampler {
+    priv khz: u64
+    priv delay: u64
+    priv step: i64
+    priv late: Vec<i64>
+    priv poles: Vec<i64>
+    priv past: Vec<i64>
+}
+
+pub fn create(khz: u64) -> Upsampler {
+    let delay: u64 = match khz { 8 => 0, 12 => 4, _ => 7 }
+    let hz = khz.to_i64() * 1000
+    let step = (hz << 15) / 48000 << 2
+    while opus.fixed.mulww(step, 48000) < hz * 2 { step += 1 }
+    Upsampler { khz, delay, step, late: Vec.filled(delay, 0), poles: Vec.filled(6, 0), past: Vec.filled(KEPT, 0) }
+}
+
+/// Gives `48 / khz` samples for each one in `sound`, which must be at least 1 ms.
+pub fn run(mut u: Upsampler, sound: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(sound.len * 48 / u.khz)
+    let cut = u.khz - u.delay
+    let first = u.late.clone()
+    for i in 0..cut { first.push(sound[i]) }
+    batch(mut u, first, mut out)
+    let from = cut
+    let end = sound.len - u.delay
+    while from < end {
+        let to = std.num.min(end, from + 10 * u.khz)
+        batch(mut u, sound[from..to], mut out)
+        from = to
+    }
+    u.late = sound[end..sound.len].to_vec()
+    out
+}
+
+/// Three all-pass steps.
+priv fn pass(mut poles: Vec<i64>, at: u64, x: i64, by: [i64; 3]) -> i64 {
+    let v = x
+    for k in 0..3 {
+        let y = opus.fixed.wrap(v - poles[at + k])
+        let add = (y * by[k] >> 16) + (if k == 2 { y } else { 0 })
+        let next = opus.fixed.wrap(poles[at + k] + add)
+        poles[at + k] = opus.fixed.wrap(v + add)
+        v = next
+    }
+    opus.fixed.fit16(opus.fixed.round(v, 10))
+}
+
+priv fn batch(mut u: Upsampler, sound: [i64], mut out: Vec<i64>) {
+    let twice = u.past.clone()
+    for x in sound {
+        twice.push(pass(mut u.poles, 0, x << 10, EVEN))
+        twice.push(pass(mut u.poles, 3, x << 10, ODD))
+    }
+    let end = sound.len.to_i64() << 17
+    let at: i64 = 0
+    while at < end {
+        let row = ((at & 0xFFFF) * 12 >> 16).to_u64()
+        let p = (at >> 16).to_u64()
+        let sum: i64 = 0
+        for k in 0..4 {
+            sum += twice[p + k] * opus.silk_tables.BETWEEN_SAMPLES[4 * row + k]
+            sum += twice[p + 7 - k] * opus.silk_tables.BETWEEN_SAMPLES[4 * (11 - row) + k]
+        }
+        out.push(opus.fixed.fit16(opus.fixed.round(sum, 15)))
+        at += u.step
+    }
+    u.past = twice.slice(2 * sound.len, 2 * sound.len + KEPT)
+}

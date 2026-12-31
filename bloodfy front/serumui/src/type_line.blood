@@ -1,0 +1,20 @@
+/// Headline that types itself, with a caret that leaves once the line is whole.
+namespace serumui.components
+
+pub fn type_line<Msg>(mut v: ui.View<Msg>, key: str, text: str, chars: u64, size: f32, p: serumui.Palette) {
+    let n = text.floor_char_boundary(std.num.min(chars, text.len()))
+    let text_sid = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_BOLD), color: .Some(p.text) })
+    let caret_sid = v.style(ui.Style {
+        bg: .Some(p.link)
+        radius: 1.5
+        opacity: if n < text.len() { 1.0 } else { 0.0 }
+        animate: true
+    })
+    v.row(key, ui.Box { h: .Fixed { pt: size * 1.4 }, align: .Center, gap: 4.0 }) { mut v =>
+        // Screen readers get the whole line at once.
+        v.describe_label(text)
+        v.text_box("typed", text[0..n], .Hug, .Hug, text_sid)
+        v.rect("caret", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: size * 0.92 }, style: caret_sid })
+        v.decorative()
+    }
+}

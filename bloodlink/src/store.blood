@@ -1,0 +1,66 @@
+/// Songs asked for as `audius:WORDS`, `archive:WORDS` and `commons:WORDS`.
+namespace bloodlink.store
+
+@derive(Copy)
+pub enum Place { Audius, Archive, Commons }
+
+/// What was asked for.
+pub struct Wanted { place: Place, words: str }
+
+/// Entries of the Archive that are looked into for one with a song.
+const LOOKS: u64 = 3
+
+/// Reads `PLACE:WORDS`; nothing when no place is named.
+pub fn read(text: str) -> Option<Wanted> {
+    let places: Vec<(str, Place)> = [("audius:", .Audius), ("archive:", .Archive), ("commons:", .Commons)]
+    for (start, place) in places {
+        if !text.starts_with(start) { continue }
+        let words = text[start.len()..text.len()].trim()
+        return if words.is_empty() { .None } else { .Some(Wanted { place, words }) }
+    }
+    .None
+}
+
+pub fn title(s: music.Song) -> str {
+    let by = if s.author.is_empty() { "" } else { " - ${s.author}" }
+    let long = if s.length_ms == 0 { "" } else { " (${bloodlink.pick.clock(s.length_ms)})" }
+    "${s.title}$by$long"
+}
+
+/// What a search finds, one line each.
+pub fn list(w: Wanted, count: u64) -> Vec<str> needs { http.Client } fails { music.Trouble } {
+    match w.place {
+        .Audius => [title(s) for s in music.audius.search(w.words, count)?],
+        .Commons => [title(s) for s in music.commons.search(w.words, count)?],
+        .Archive => ["${i.title}${if i.author.is_empty() { "" } else { " - ${i.author}" }}" for i in music.archive.search(w.words, count)?],
+    }
+}
+
+/// The best match for the words: a song, or all songs of an entry of the Archive.
+pub fn find(w: Wanted, count: u64) -> Vec<music.Song> needs { http.Client } fails { music.Trouble } {
+    match w.place {
+        .Audius => first(music.audius.search(w.words, count)?),
+        .Commons => first(music.commons.search(w.words, count)?),
+        .Archive => {
+            let items = music.archive.search(w.words, count)?
+            for i in 0..std.num.min(LOOKS, items.len()) {
+                let songs = music.archive.songs(items[i])?
+                if !songs.is_empty() { return songs }
+            }
+            []
+        },
+    }
+}
+
+priv fn first(songs: Vec<music.Song>) -> Vec<music.Song> { songs.slice(0, std.num.min(songs.len(), 1)) }
+
+/// Fetches a song into a new file in `folder` and answers with its path.
+pub fn save(folder: str, s: music.Song) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { music.Trouble } {
+    let path = "$folder/bloodlink-${std.sys.Clock.now()}.${if s.kind.is_empty() { "sound" } else { s.kind }}"
+    let done = try music.download.run(s, path, |_| true)
+    if done is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail e.clone()
+    }
+    path
+}

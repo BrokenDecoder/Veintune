@@ -1,0 +1,106 @@
+/// Typed reads from JSON request bodies. Unknown keys are ignored, as upstream does.
+namespace lavalink.fields
+
+/// A value that is missing or of the wrong type.
+pub struct Invalid { message: str }
+
+/// A field that may be left out, sent as `null`, or sent with a value.
+@derive(Copy)
+pub enum Field<T> {
+    Omitted
+    Null
+    Given { value: T }
+}
+
+/// The value under `key`, `null` included.
+pub fn raw(v: std.json.Value, key: str) -> Field<std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return .Omitted }
+    if found.is_null() { return .Null }
+    .Given(found.to_owned())
+}
+
+priv fn wrong(key: str, want: str) -> Invalid {
+    Invalid { message: "Field '$key' must be $want" }
+}
+
+/// The object under `key`.
+pub fn object(v: std.json.Value, key: str) -> Field<std.json.Value> fails { Invalid } {
+    match raw(v, key) {
+        .Omitted => .Omitted,
+        .Null => .Null,
+        .Given(x) => if x.is_object() { .Given(x) } else { fail wrong(key, "an object") },
+    }
+}
+
+/// The string under `key`.
+pub fn text(v: std.json.Value, key: str) -> Field<str> fails { Invalid } {
+    match raw(v, key) {
+        .Omitted => .Omitted,
+        .Null => .Null,
+        .Given(x) => {
+            let .Some(s) = x.as_str() else { fail wrong(key, "a string") }
+            .Given(s)
+        },
+    }
+}
+
+/// The whole number under `key`.
+pub fn whole(v: std.json.Value, key: str) -> Field<i64> fails { Invalid } {
+    match raw(v, key) {
+        .Omitted => .Omitted,
+        .Null => .Null,
+        .Given(x) => {
+            let .Some(n) = x.as_i64() else { fail wrong(key, "a whole number") }
+            .Given(n)
+        },
+    }
+}
+
+/// The boolean under `key`.
+pub fn flag(v: std.json.Value, key: str) -> Field<bool> fails { Invalid } {
+    match raw(v, key) {
+        .Omitted => .Omitted,
+        .Null => .Null,
+        .Given(x) => {
+            let .Some(b) = x.as_bool() else { fail wrong(key, "true or false") }
+            .Given(b)
+        },
+    }
+}
+
+/// `f` as an option, refusing `null`: for fields that may be left out but not cleared.
+pub fn some<T>(move f: Field<T>, key: str) -> Option<T> fails { Invalid } {
+    match move f {
+        .Omitted => .None,
+        .Null => fail Invalid { message: "Field '$key' must not be null" },
+        .Given(x) => .Some(x),
+    }
+}
+
+/// The required string under `key`.
+pub fn need_text(v: std.json.Value, key: str) -> str fails { Invalid } {
+    let .Some(s) = some(text(v, key)?, key)? else { fail wrong(key, "present") }
+    s
+}
+
+/// A JSON string.
+pub fn str_value(s: str) -> std.json.Value { .Str(s.clone()) }
+
+/// A JSON boolean.
+pub fn bool_value(b: bool) -> std.json.Value { .Bool(b) }
+
+/// A JSON string, or `null`.
+pub fn opt_str(s: Option<str>) -> std.json.Value {
+    match s {
+        .Some(x) => .Str(x.clone()),
+        .None => .Null,
+    }
+}
+
+/// A JSON array of `items`.
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    .List(move items.items)
+}
+
+/// `{}`.
+pub fn empty() -> std.json.Value { std.json.object().finish() }

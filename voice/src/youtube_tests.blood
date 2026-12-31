@@ -1,0 +1,33 @@
+namespace voice.youtube_tests
+
+test "youtube_commands_cannot_be_given_options" {
+    let line = voice.youtube.search_line(["yt-dlp"], "--exec evil", 5)
+    assert line.slice(line.len() - 2, line.len()) == ["--", "ytsearch5:--exec evil"]
+    let play = voice.youtube.stream_line(["python", "-m", "yt_dlp"], "dQw4w9WgXcQ")
+    assert play.slice(0, 3) == ["python", "-m", "yt_dlp"]
+    assert play.contains("774/251/250/249/bestaudio[acodec=opus]")
+    assert play.slice(play.len() - 2, play.len()) == ["--", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+}
+
+test "youtube_addresses_and_ids_are_told_apart" {
+    assert voice.youtube.is_id("dQw4w9WgXcQ")
+    assert !voice.youtube.is_id("dQw4w9WgXc")
+    assert !voice.youtube.is_id("dQw4w9WgXc/")
+    assert voice.youtube.is_url("https://youtu.be/dQw4w9WgXcQ")
+    assert voice.youtube.is_url("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert !voice.youtube.is_url("https://youtube.com.example.org/")
+    assert !voice.youtube.is_url("file:///youtube.com/")
+}
+
+test "youtube_listings_are_read" {
+    let one = voice.youtube.read_page("{\"id\":\"dQw4w9WgXcQ\",\"title\":\"Song\",\"channel\":\"Band\",\"duration\":212}")?
+    assert one.title.is_none()
+    assert one.videos[0].author == "Band"
+    assert one.videos[0].length_ms == 212_000
+    let list = voice.youtube.read_page("{\"title\":\"Mix\",\"entries\":[{\"id\":\"UCchannel\"},null,{\"id\":\"dQw4w9WgXcQ\",\"uploader\":\"Up\",\"duration\":null,\"live_status\":\"is_live\"}]}")?
+    assert list.title == .Some("Mix")
+    assert list.videos.len() == 1
+    assert list.videos[0].author == "Up"
+    assert list.videos[0].is_live
+    assert (try voice.youtube.read_page("oops")).is_err()
+}

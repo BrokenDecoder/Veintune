@@ -1,0 +1,94 @@
+/// The expected bits are what Java answered; see tools/sound.
+namespace sound.sound_tests
+
+const FRAMES: u64 = 2000
+
+/// The same made-up sound as in tools/sound/Reference.java.
+priv fn input() -> Vec<f32> {
+    let seed: u64 = 12345
+    let out: Vec<f32> = []
+    for _ in 0..FRAMES * 2 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        out.push(((seed / 65536).to_i64() - 16384).to_f64().to_f32() / 16384.0)
+    }
+    out
+}
+
+/// The last two frames, which depend on everything before them.
+priv fn last(pcm: Vec<f32>) -> Vec<u32> { [pcm[i].to_bits() for i in pcm.len() - 4..pcm.len()] }
+
+test "the_equalizer_answers_as_lavaplayers" {
+    let gains: Vec<f32> = [(i.to_i64() - 5).to_f64().to_f32() * 0.05 for i in 0..15]
+    let p = input()
+    let e = sound.equalizer.create(gains)
+    sound.equalizer.apply(mut e, mut p)
+    assert last(p) == [3212836864, 1060105148, 1065353216, 1059687727]
+}
+
+test "sound_in_pieces_is_treated_like_sound_in_one" {
+    let settings = sound.chain.Settings {
+        volume: 1.2, equalizer: [0.1, 0.2], karaoke: .Some(sound.effects.KaraokeSettings {}),
+        tremolo: .Some(sound.chain.Swing {}), vibrato: .Some(sound.chain.Swing {}), rotation_hz: 0.2, smoothing: 5.0,
+    }
+    let whole = input()
+    let one = sound.chain.create(settings)?
+    sound.chain.apply(mut one, mut whole)
+    let many = sound.chain.create(settings)?
+    let joined: Vec<f32> = []
+    let given = input()
+    let at: u64 = 0
+    while at < given.len() {
+        let piece = given.slice(at, std.num.min(at + 194, given.len()))
+        sound.chain.apply(mut many, mut piece)
+        joined.append_cloned(piece)
+        at += 194
+    }
+    assert joined == whole
+}
+
+test "the_swinging_effects_answer_as_lavadsps" {
+    let p = input()
+    let t = sound.effects.tremolo(7.3, 0.6)
+    sound.effects.tremble(mut t, mut p)
+    assert last(p) == [3209302116, 1059178228, 1064502458, 3187327545]
+    p = input()
+    let r = sound.effects.rotation(0.2)
+    sound.effects.rotate(mut r, mut p)
+    assert last(p) == [3201847136, 1050409263, 1057101697, 3178350475]
+    p = input()
+    let v = sound.effects.vibrato(5.5, 0.7)
+    sound.effects.waver(mut v, mut p)
+    assert last(p) == [1063915942, 1064807932, 1063605370, 1063026497]
+}
+
+test "the_other_effects_answer_as_lavadsps" {
+    let p = input()
+    let k = sound.effects.karaoke(sound.effects.KaraokeSettings { level: 0.9, mono_level: 0.8, band: 250.0, width: 90.0 })
+    sound.effects.remove_voice(mut k, mut p)
+    assert last(p) == [3216008887, 1068448635, 1066043522, 3212659965]
+    p = input()
+    let l = sound.effects.low_pass(20.0)
+    sound.effects.smooth(mut l, mut p)
+    assert last(p) == [1014541944, 1024866558, 1031827026, 1021994466]
+    p = input()
+    sound.effects.volume(mut p, 0.5)
+    assert last(p) == [3198904100, 1049180842, 1053698485, 3176446642]
+}
+
+test "volume_follows_lavaplayers_curve_and_never_runs_over" {
+    let p: Vec<i16> = [-32768, -10368, 32736]
+    sound.volume.apply(mut p, 37)
+    assert p == [-9859, -3119, 9850]
+    let q: Vec<i16> = [-32768, 100, 32736]
+    sound.volume.apply(mut q, 1000)
+    assert q[0] == -32768 && q[2] == 32767
+}
+
+test "no_settings_change_nothing_and_bad_ones_are_refused" {
+    let p = input()
+    let c = sound.chain.create(sound.chain.Settings {})?
+    sound.chain.apply(mut c, mut p)
+    assert p == input()
+    assert (try sound.chain.create(sound.chain.Settings { vibrato: .Some(sound.chain.Swing { hz: 15.0 }) })).is_err()
+    assert (try sound.chain.create(sound.chain.Settings { tremolo: .Some(sound.chain.Swing { depth: 1.5 }) })).is_err()
+}

@@ -1,0 +1,174 @@
+/// The loudness of each band: a rough step, a finer one, and whatever bits are left (section 4.3.2).
+/// Loudness is kept as `21 * channel + band`, in powers of two.
+namespace opus.energy
+
+pub const COUNT: u64 = 21
+const PREDICTION: [f32; 4] = [0.8984375, 0.796875, 0.6484375, 0.5]
+const LEAK: [f32; 4] = [0.920013427734375, 0.67999267578125, 0.3699951171875, 0.20001220703125]
+const LEAK_ALONE: f32 = 0.149993896484375
+const SMALL: [u8; 3] = [2, 1, 0]
+/// Past this many fine bits a band takes no more.
+pub const MAX_FINE: i64 = 8
+
+priv fn decay_start(fs: u64, decay: u64) -> u64 { (32736 - fs) * (16384 - decay) >> 15 }
+
+priv fn read_laplace(mut c: opus.range.Coder, first: u64, decay: u64) -> i64 {
+    let fm = opus.range.peek(mut c, 32768)
+    let fs = first
+    let low: u64 = 0
+    let val: i64 = 0
+    if fm >= fs {
+        val = 1
+        low = fs
+        fs = decay_start(fs, decay) + 1
+        while fs > 1 && fm >= low + 2 * fs {
+            fs = fs * 2
+            low += fs
+            fs = ((fs - 2) * decay >> 15) + 1
+            val += 1
+        }
+        if fs <= 1 {
+            let di = (fm - low) >> 1
+            val += di.to_i64()
+            low += 2 * di
+        }
+        if fm < low + fs { val = 0 - val } else { low += fs }
+    }
+    opus.range.took(mut c, low, std.num.min(low + fs, 32768), 32768)
+    val
+}
+
+/// Gives the number that was really written, which can be nearer to 0.
+priv fn write_laplace(mut c: opus.range.Coder, value: i64, first: u64, decay: u64) -> i64 {
+    if value == 0 {
+        opus.range.encode(mut c, 0, first, 32768)
+        return 0
+    }
+    let down = value < 0
+    let val = std.i64.abs(value).to_u64()
+    let low = first
+    let fs = decay_start(first, decay)
+    let i: u64 = 1
+    while fs > 0 && i < val {
+        fs = fs * 2
+        low += fs + 2
+        fs = fs * decay >> 15
+        i += 1
+    }
+    let sent = val
+    if fs == 0 {
+        let room = (32768 - low + (if down { 1 } else { 0 })) >> 1
+        let di = std.num.min(val - i, room - 1)
+        low += 2 * di + (if down { 0 } else { 1 })
+        fs = std.num.min(1, 32768 - low)
+        sent = i + di
+    } else {
+        fs += 1
+        if !down { low += fs }
+    }
+    opus.range.encode(mut c, low, low + fs, 32768)
+    if down { 0 - sent.to_i64() } else { sent.to_i64() }
+}
+
+/// Reads or writes one rough step, by how many bits are left.
+priv fn step(mut c: opus.range.Coder, want: i64, left: i64, at: u64) -> i64 {
+    if left >= 15 {
+        let first = opus.celt_tables.ENERGY_MODEL[at].to_u64() << 7
+        let decay = opus.celt_tables.ENERGY_MODEL[at + 1].to_u64() << 6
+        return if c.writes { write_laplace(mut c, want, first, decay) } else { read_laplace(mut c, first, decay) }
+    }
+    if left >= 2 {
+        let v = std.num.clamp(want, -1, 1)
+        let s = opus.range.symbol(mut c, if v < 0 { 1 } else { (2 * v).to_u64() }, SMALL, 2)
+        return match s { 0 => 0, 1 => -1, _ => 1 }
+    }
+    if left >= 1 { return if opus.range.bit(mut c, want < 0, 1) { -1 } else { 0 } }
+    -1
+}
+
+pub fn read_coarse(mut c: opus.range.Coder, mut old: Vec<f32>, start: u64, end: u64, alone: bool, channels: u64, lm: u64) {
+    let coef: f32 = if alone { 0.0 } else { PREDICTION[lm] }
+    let beta = if alone { LEAK_ALONE } else { LEAK[lm] }
+    let budget = c.storage.to_i64() * 8
+    let model = 84 * lm + (if alone { 42 } else { 0 })
+    let prev: [f32; 2] = [0.0, 0.0]
+    for i in start..end {
+        for ch in 0..channels {
+            let left = budget - opus.range.tell(c)
+            let q = step(mut c, 0, left, model + 2 * std.num.min(i, 20)).to_f64().to_f32()
+            let at = i + ch * COUNT
+            old[at] = coef * std.f32.max(-9.0, old[at]) + prev[ch] + q
+            prev[ch] = prev[ch] + q - beta * q
+        }
+    }
+}
+
+/// What the encoder needs to remember between the steps.
+pub struct Goal { pub want: Vec<f32>, pub error: Vec<f32> }
+
+/// Writes the rough step. `old` becomes what the decoder will have.
+pub fn write_coarse(mut c: opus.range.Coder, mut g: Goal, mut old: Vec<f32>, end: u64, alone: bool, channels: u64, lm: u64, bytes: u64) {
+    let coef: f32 = if alone { 0.0 } else { PREDICTION[lm] }
+    let beta = if alone { LEAK_ALONE } else { LEAK[lm] }
+    let budget = c.storage.to_i64() * 8
+    let model = 84 * lm + (if alone { 42 } else { 0 })
+    let max_decay = std.f32.min(16.0, 0.125 * bytes.to_f64().to_f32())
+    let prev: [f32; 2] = [0.0, 0.0]
+    if opus.range.tell(c) + 3 <= budget { opus.range.bit(mut c, alone, 3) }
+    for i in 0..end {
+        for ch in 0..channels {
+            let at = i + ch * COUNT
+            let x = g.want[at]
+            let before = std.f32.max(-9.0, old[at])
+            let f = x - coef * before - prev[ch]
+            let qi = std.f32.floor(0.5 + f).to_i64()
+            let bound = std.f32.max(-28.0, old[at]) - max_decay
+            if qi < 0 && x < bound { qi = std.num.min(0, qi + (bound - x).to_i64()) }
+            let left = budget - opus.range.tell(c)
+            let spare = left - (3 * channels * (end - i)).to_i64()
+            if i != 0 && spare < 24 { qi = std.num.min(1, qi) }
+            if i != 0 && spare < 16 { qi = std.num.max(-1, qi) }
+            let q = step(mut c, qi, left, model + 2 * std.num.min(i, 20)).to_f64().to_f32()
+            g.error[at] = f - q
+            old[at] = coef * before + prev[ch] + q
+            prev[ch] = prev[ch] + q - beta * q
+        }
+    }
+}
+
+/// Reads or writes the finer step. Reading ignores `error`.
+pub fn fine(mut c: opus.range.Coder, mut old: Vec<f32>, mut error: Vec<f32>, bits: Vec<i64>, start: u64, end: u64, channels: u64) {
+    for i in start..end {
+        if bits[i] <= 0 { continue }
+        let count = bits[i].to_u64()
+        let steps = (1 << count).to_f64().to_f32()
+        for ch in 0..channels {
+            let at = i + ch * COUNT
+            let want: f32 = if c.writes { std.f32.clamp(std.f32.floor((error[at] + 0.5) * steps), 0.0, steps - 1.0) } else { 0.0 }
+            let q = opus.range.bits(mut c, want.to_u64(), count)
+            let offset = (q.to_f64().to_f32() + 0.5) / steps - 0.5
+            old[at] = old[at] + offset
+            if c.writes { error[at] = error[at] - offset }
+        }
+    }
+}
+
+/// Spends the bits that nothing else used.
+pub fn last(mut c: opus.range.Coder, mut old: Vec<f32>, mut error: Vec<f32>, a: opus.alloc.Plan, start: u64, end: u64, channels: u64, spare: i64) {
+    let left = spare
+    for late in [false, true] {
+        for i in start..end {
+            if left < channels.to_i64() { break }
+            if a.fine[i] >= MAX_FINE || a.late[i] != late { continue }
+            let half = 1.0 / (2 << a.fine[i].to_u64()).to_f64().to_f32()
+            for ch in 0..channels {
+                let at = i + ch * COUNT
+                let up = opus.range.bits(mut c, if c.writes && error[at] >= 0.0 { 1 } else { 0 }, 1) == 1
+                let offset = (if up { 0.5 } else { -0.5 }) * half
+                old[at] = old[at] + offset
+                if c.writes { error[at] = error[at] - offset }
+                left -= 1
+            }
+        }
+    }
+}

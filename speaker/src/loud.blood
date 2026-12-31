@@ -1,0 +1,88 @@
+/// Volume, and a limiter that keeps loud music from distorting: it turns the sound down smoothly just
+/// before a peak and lets it come back slowly after. Sound that needs neither passes unchanged.
+namespace speaker.loud
+
+/// The gain is chosen for blocks of 5 ms, looking one block ahead.
+const BLOCK: u64 = 240
+const FLOATS: u64 = 480
+const CEILING: f32 = 0.98
+/// How much of the gain may come back in a block: all of it takes 200 ms.
+const BACK: f32 = 0.025
+const DB_PER_DOUBLING: f64 = 6.020599913279624
+
+/// `held` waits for the block after it; `gain` is the limiter's where `held` starts.
+pub struct Loud { priv held: Vec<f32>, priv gain: f32, priv volume: f32 }
+
+/// Starts at `volume`, 1 being as it is.
+pub fn create(volume: f32) -> Loud { Loud { held: [], gain: 1.0, volume } }
+
+/// The factor for a change in decibels.
+pub fn factor(db: f64) -> f32 { std.f64.exp2(db / DB_PER_DOUBLING).to_f32() }
+
+/// Frames that wait for what comes after them.
+pub fn waiting(l: Loud) -> u64 { l.held.len() / 2 }
+
+/// Forgets what waits, for a jump to another place.
+pub fn reset(mut l: Loud) {
+    l.held.clear()
+    l.gain = 1.0
+}
+
+/// The highest gain that keeps the block at `at` below the ceiling.
+priv fn allowed(pcm: [f32], at: u64) -> f32 {
+    let peak: f32 = 0.0
+    for i in at..at + FLOATS {
+        let x = if pcm[i] < 0.0 { -pcm[i] } else { pcm[i] }
+        if x > peak { peak = x }
+    }
+    if peak > CEILING { CEILING / peak } else { 1.0 }
+}
+
+/// Takes in samples at `volume` and answers with those that are ready. A new volume is reached
+/// gradually within these samples, so that it does not click.
+pub fn feed(mut l: Loud, pcm: [f32], volume: f32) -> Vec<f32> {
+    let frames = pcm.len / 2
+    if frames == 0 { return [] }
+    let step = (volume - l.volume) / frames.to_f64().to_f32()
+    let v = l.volume
+    l.held.reserve(pcm.len)
+    for i in 0..frames {
+        v += step
+        l.held.push(pcm[2 * i] * v)
+        l.held.push(pcm[2 * i + 1] * v)
+    }
+    l.volume = volume
+    limit(mut l)
+}
+
+priv fn limit(mut l: Loud) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(l.held.len())
+    let at: u64 = 0
+    while at + 2 * FLOATS <= l.held.len() {
+        let here = allowed(l.held, at)
+        let from = std.f32.min(l.gain, here)
+        // Both ends of the slope are allowed here, so everything between is as well.
+        let to = std.f32.min(std.f32.min(here, allowed(l.held, at + FLOATS)), from + BACK)
+        let step = (to - from) / BLOCK.to_f64().to_f32()
+        let g = from
+        for i in 0..BLOCK {
+            g += step
+            out.push(l.held[at + 2 * i] * g)
+            out.push(l.held[at + 2 * i + 1] * g)
+        }
+        l.gain = to
+        at += FLOATS
+    }
+    l.held = l.held.slice(at, l.held.len())
+    out
+}
+
+/// The last samples, once no more will come.
+pub fn finish(mut l: Loud) -> Vec<f32> {
+    let left = l.held.len()
+    if left == 0 { return [] }
+    l.held.append_move(Vec.filled(3 * FLOATS - left, 0.0))
+    let out = limit(mut l)
+    l.held.clear()
+    out.slice(0, left)
+}

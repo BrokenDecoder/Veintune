@@ -1,0 +1,93 @@
+/// Player and window icons drawn as strokes, for systems whose icon font lacks them.
+namespace serumui.components
+
+@derive(Copy, Eq) pub enum Glyph { Heart, HeartFull, Shuffle, Repeat, RepeatOne, Next, Prev, Play, Pause, Minimise, Maximise, Restore, Close }
+
+/// A point given as fractions of a square `s` wide, drawn in towards its middle by `k`.
+priv fn glyph_at(s: f32, k: f32, x: f32, y: f32) -> ui.canvas.Pt { ink_at(s * (0.5 + (x - 0.5) * k), s * (0.5 + (y - 0.5) * k)) }
+
+priv fn glyph_heart(mut c: ui.canvas.Ctx, s: f32, full: bool, ink: ui.Color) {
+    let rounds: u64 = if full { 6 } else { 1 }
+    for r in 0..rounds {
+        // Smaller hearts inside the outline fill it.
+        let k = 1.0 - 0.17 * r.to_f32()
+        let st = ink_line(if full { s * 0.12 } else { s * 0.085 }, ink)
+        c.cubic_bezier(glyph_at(s, k, 0.5, 0.84), glyph_at(s, k, 0.02, 0.52), glyph_at(s, k, 0.12, 0.14), glyph_at(s, k, 0.34, 0.16), st)
+        c.quad_bezier(glyph_at(s, k, 0.34, 0.16), glyph_at(s, k, 0.45, 0.17), glyph_at(s, k, 0.5, 0.3), st)
+        c.quad_bezier(glyph_at(s, k, 0.5, 0.3), glyph_at(s, k, 0.55, 0.17), glyph_at(s, k, 0.66, 0.16), st)
+        c.cubic_bezier(glyph_at(s, k, 0.66, 0.16), glyph_at(s, k, 0.88, 0.14), glyph_at(s, k, 0.98, 0.52), glyph_at(s, k, 0.5, 0.84), st)
+    }
+}
+
+priv fn glyph_frame(mut c: ui.canvas.Ctx, s: f32, x: f32, y: f32, side: f32, st: ui.canvas.StrokeStyle) {
+    let corners = [ink_at(s * x, s * y), ink_at(s * (x + side), s * y), ink_at(s * (x + side), s * (y + side)), ink_at(s * x, s * (y + side))]
+    for i in 0..4u64 { c.line(corners[i], corners[(i + 1) % 4], st) }
+}
+
+priv fn glyph_paint(mut c: ui.canvas.Ctx, which: Glyph, s: f32, ink: ui.Color) {
+    let st = ink_line(s * 0.09, ink)
+    match which {
+        .Heart => glyph_heart(mut c, s, false, ink)
+        .HeartFull => glyph_heart(mut c, s, true, ink)
+        .Shuffle => {
+            c.cubic_bezier(glyph_at(s, 1.0, 0.1, 0.28), glyph_at(s, 1.0, 0.45, 0.28), glyph_at(s, 1.0, 0.45, 0.72), glyph_at(s, 1.0, 0.86, 0.72), st)
+            c.cubic_bezier(glyph_at(s, 1.0, 0.1, 0.72), glyph_at(s, 1.0, 0.45, 0.72), glyph_at(s, 1.0, 0.45, 0.28), glyph_at(s, 1.0, 0.86, 0.28), st)
+            c.line(glyph_at(s, 1.0, 0.74, 0.16), glyph_at(s, 1.0, 0.88, 0.28), st)
+            c.line(glyph_at(s, 1.0, 0.74, 0.4), glyph_at(s, 1.0, 0.88, 0.28), st)
+            c.line(glyph_at(s, 1.0, 0.74, 0.6), glyph_at(s, 1.0, 0.88, 0.72), st)
+            c.line(glyph_at(s, 1.0, 0.74, 0.84), glyph_at(s, 1.0, 0.88, 0.72), st)
+        }
+        .Repeat | .RepeatOne => {
+            c.line(glyph_at(s, 1.0, 0.14, 0.5), glyph_at(s, 1.0, 0.14, 0.28), st)
+            c.line(glyph_at(s, 1.0, 0.14, 0.28), glyph_at(s, 1.0, 0.86, 0.28), st)
+            c.line(glyph_at(s, 1.0, 0.74, 0.14), glyph_at(s, 1.0, 0.88, 0.28), st)
+            c.line(glyph_at(s, 1.0, 0.74, 0.42), glyph_at(s, 1.0, 0.88, 0.28), st)
+            c.line(glyph_at(s, 1.0, 0.86, 0.5), glyph_at(s, 1.0, 0.86, 0.72), st)
+            c.line(glyph_at(s, 1.0, 0.86, 0.72), glyph_at(s, 1.0, 0.14, 0.72), st)
+            c.line(glyph_at(s, 1.0, 0.26, 0.58), glyph_at(s, 1.0, 0.12, 0.72), st)
+            c.line(glyph_at(s, 1.0, 0.26, 0.86), glyph_at(s, 1.0, 0.12, 0.72), st)
+            if which == .RepeatOne { c.line(glyph_at(s, 1.0, 0.5, 0.42), glyph_at(s, 1.0, 0.5, 0.58), st) }
+        }
+        .Next => {
+            c.tri_solid(glyph_at(s, 1.0, 0.16, 0.16), glyph_at(s, 1.0, 0.16, 0.84), glyph_at(s, 1.0, 0.7, 0.5), ink, 0u32)
+            c.line(glyph_at(s, 1.0, 0.8, 0.2), glyph_at(s, 1.0, 0.8, 0.8), ink_line(s * 0.12, ink))
+        }
+        .Prev => {
+            c.tri_solid(glyph_at(s, 1.0, 0.84, 0.16), glyph_at(s, 1.0, 0.84, 0.84), glyph_at(s, 1.0, 0.3, 0.5), ink, 0u32)
+            c.line(glyph_at(s, 1.0, 0.2, 0.2), glyph_at(s, 1.0, 0.2, 0.8), ink_line(s * 0.12, ink))
+        }
+        .Play => c.tri_solid(glyph_at(s, 1.0, 0.24, 0.12), glyph_at(s, 1.0, 0.24, 0.88), glyph_at(s, 1.0, 0.88, 0.5), ink, 0u32)
+        .Pause => {
+            c.line(glyph_at(s, 1.0, 0.32, 0.2), glyph_at(s, 1.0, 0.32, 0.8), ink_line(s * 0.2, ink))
+            c.line(glyph_at(s, 1.0, 0.68, 0.2), glyph_at(s, 1.0, 0.68, 0.8), ink_line(s * 0.2, ink))
+        }
+        .Minimise => c.line(glyph_at(s, 1.0, 0.14, 0.5), glyph_at(s, 1.0, 0.86, 0.5), st)
+        .Maximise => glyph_frame(mut c, s, 0.16, 0.16, 0.68, st)
+        .Restore => {
+            glyph_frame(mut c, s, 0.12, 0.32, 0.54, st)
+            c.line(glyph_at(s, 1.0, 0.34, 0.12), glyph_at(s, 1.0, 0.88, 0.12), st)
+            c.line(glyph_at(s, 1.0, 0.88, 0.12), glyph_at(s, 1.0, 0.88, 0.66), st)
+        }
+        .Close => {
+            c.line(glyph_at(s, 1.0, 0.18, 0.18), glyph_at(s, 1.0, 0.82, 0.82), st)
+            c.line(glyph_at(s, 1.0, 0.82, 0.18), glyph_at(s, 1.0, 0.18, 0.82), st)
+        }
+    }
+}
+
+pub fn glyph<Msg>(mut v: ui.View<Msg>, key: str, which: Glyph, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => glyph_paint(mut c, which, size, ink) }
+}
+
+/// The mark: a pulse with one long beat.
+pub fn pulse_mark<Msg>(mut v: ui.View<Msg>, key: str, size: f32, p: serumui.Palette) {
+    let lit = p.link
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let tall: Vec<f32> = [0.16, 0.34, 0.92, 0.5, 0.22]
+        for k in 0..tall.len() {
+            let x = size * (0.14 + 0.18 * k.to_f32())
+            let half = size * tall[k] * 0.44
+            c.line(ink_at(x, size * 0.5 - half), ink_at(x, size * 0.5 + half), ink_line(size * 0.1, lit))
+        }
+    }
+}

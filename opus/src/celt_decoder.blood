@@ -1,0 +1,347 @@
+/// The half of Opus that carries music, back to sound (section 4.3). Always gives two channels at 48 kHz.
+namespace opus.celt_decoder
+
+const BANDS: u64 = 21
+/// How much sound is kept for the pitch filter.
+const PAST: u64 = 2048
+const OVERLAP: u64 = 120
+const ROW: u64 = 2168
+const SHORT: u64 = 120
+const PREEMPHASIS: f32 = 0.85000610351
+const QUIET: f32 = -28.0
+const MIN_PERIOD: u64 = 15
+const TRIM: [u8; 11] = [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0]
+const SPREAD: [u8; 4] = [25, 23, 2, 0]
+const TAPSET: [u8; 3] = [2, 1, 0]
+const TAPS: [f32; 9] = [0.3066406250, 0.2170410156, 0.1296386719, 0.4638671875, 0.2680664062, 0.0, 0.7998046875, 0.1000976562, 0.0]
+const TF: [i64; 32] = [
+    0, -1, 0, -1, 0, -1, 0, -1,
+    0, -1, 0, -2, 1, 0, 1, -1,
+    0, -2, 0, -3, 2, 0, 1, -1,
+    0, -2, 0, -3, 3, 0, 1, -1,
+]
+
+/// A pitch that is brought out again after coding.
+@derive(Copy)
+struct Pitch { period: u64 = 0, gain: f32 = 0.0, tapset: u64 = 0 }
+
+pub struct Decoder {
+    priv plans: Vec<opus.mdct.Plan>
+    priv past: Vec<f32>
+    priv old: Vec<f32>
+    priv log1: Vec<f32>
+    priv log2: Vec<f32>
+    priv floor: Vec<f32>
+    priv job: opus.bands.Job
+    priv pitch: Pitch
+    priv pitch_before: Pitch
+    priv emphasis: [f32; 2]
+    priv lost: u64
+    priv x: Vec<f32>
+    priv freq: Vec<f32>
+    priv work: Vec<f32>
+}
+
+pub fn create() -> Decoder {
+    Decoder {
+        plans: [opus.mdct.plan(120), opus.mdct.plan(240), opus.mdct.plan(480), opus.mdct.plan(960)],
+        past: Vec.filled(2 * ROW, 0.0), old: Vec.filled(2 * BANDS, 0.0), log1: Vec.filled(2 * BANDS, QUIET), log2: Vec.filled(2 * BANDS, QUIET),
+        floor: Vec.filled(2 * BANDS, 0.0), job: opus.bands.job(0), pitch: Pitch {}, pitch_before: Pitch {}, emphasis: [0.0, 0.0], lost: 0,
+        x: Vec.filled(1920, 0.0), freq: Vec.filled(960, 0.0), work: Vec.filled(960, 0.0),
+    }
+}
+
+/// Forgets what came before.
+pub fn reset(mut d: Decoder) {
+    for i in 0..d.past.len() { d.past[i] = 0.0 }
+    for i in 0..2 * BANDS {
+        d.old[i] = 0.0
+        d.log1[i] = QUIET
+        d.log2[i] = QUIET
+        d.floor[i] = 0.0
+    }
+    d.job.seed = 0
+    d.pitch = Pitch {}
+    d.pitch_before = Pitch {}
+    d.emphasis = [0.0, 0.0]
+    d.lost = 0
+}
+
+/// Which bands a frame has, in how many channels. `lm` says how long it is: 120 samples times `2^lm`.
+@derive(Copy)
+pub struct Span { pub start: u64, pub end: u64, pub channels: u64, pub lm: u64 }
+
+/// The swap of time for frequency in each band, read or written.
+pub fn tf_changes(mut c: opus.range.Coder, mut tf: Vec<i64>, s: Span, short: bool, select: bool) {
+    let budget = c.storage.to_i64() * 8
+    let logp: u64 = if short { 2 } else { 4 }
+    let keeps = s.lm > 0 && opus.range.tell(c) + logp.to_i64() + 1 <= budget
+    if keeps { budget -= 1 }
+    let now = false
+    let changed = false
+    for i in s.start..s.end {
+        if opus.range.tell(c) + logp.to_i64() <= budget {
+            now = opus.range.bit(mut c, (tf[i] == 1) != now, logp) != now
+            changed = changed || now
+        }
+        tf[i] = if now { 1 } else { 0 }
+        logp = if short { 4 } else { 5 }
+    }
+    let row = 8 * s.lm + (if short { 4 } else { 0 })
+    let any: u64 = if changed { 1 } else { 0 }
+    let other = keeps && TF[row + any] != TF[row + 2 + any] && opus.range.bit(mut c, select, 1)
+    for i in s.start..s.end { tf[i] = TF[row + (if other { 2 } else { 0 }) + tf[i].to_u64()] }
+}
+
+/// Extra bits for some bands, read or written. Gives them with what is left of the packet, in eighths.
+pub fn boosts(mut c: opus.range.Coder, mut wants: Vec<i64>, s: Span, cap: Vec<i64>) -> i64 {
+    let total = c.storage.to_i64() * 64
+    let first: u64 = 6
+    for i in s.start..s.end {
+        let width = s.channels.to_i64() * opus.alloc.width(i) << s.lm.to_i64()
+        let quanta = std.num.min(width * 8, std.num.max(48, width))
+        let logp = first
+        let boost: i64 = 0
+        let times: i64 = 0
+        while opus.range.tell_fine(c) + logp.to_i64() * 8 < total && boost < cap[i] {
+            if !opus.range.bit(mut c, times < wants[i], logp) { break }
+            boost += quanta
+            total -= quanta
+            times += 1
+            logp = 1
+        }
+        if boost > 0 { first = std.num.max(2, first - 1) }
+        wants[i] = boost
+    }
+    total
+}
+
+priv fn read_pitch(mut c: opus.range.Coder, total: i64) -> Pitch {
+    if !opus.range.bit(mut c, false, 1) { return Pitch {} }
+    let octave = opus.range.uint(mut c, 0, 6)
+    let period = (16 << octave) + opus.range.bits(mut c, 0, 4 + octave) - 1
+    let gain = 0.09375 * (opus.range.bits(mut c, 0, 3) + 1).to_f64().to_f32()
+    let tapset = if opus.range.tell(c) + 2 <= total { opus.range.symbol(mut c, 0, TAPSET, 2) } else { 0 }
+    Pitch { period, gain, tapset }
+}
+
+/// After a loss the loudness that was foretold is less sure, so it is lowered.
+priv fn doubt(mut d: Decoder, s: Span) {
+    let missing = std.num.min(10, d.lost >> s.lm).to_f64().to_f32()
+    let safety: f32 = match s.lm { 0 => 1.5, 1 => 0.5, _ => 0.0 }
+    for ch in 0..2 {
+        for i in s.start..s.end {
+            let at = ch * BANDS + i
+            let e0 = d.old[at]
+            let e1 = d.log1[at]
+            let e2 = d.log2[at]
+            let e = if e0 < std.f32.max(e1, e2) {
+                let slope = std.f32.max(e1 - e0, 0.5 * (e2 - e0))
+                std.f32.max(-20.0, e0 - std.f32.max(0.0, (1.0 + missing) * slope))
+            } else {
+                std.f32.min(std.f32.min(e0, e1), e2)
+            }
+            d.old[at] = e - safety
+        }
+    }
+}
+
+/// Decodes one frame from `c`. Gives `240 << lm` numbers, two for each sample.
+pub fn decode(mut d: Decoder, mut c: opus.range.Coder, s: Span) -> Vec<f32> {
+    let n = SHORT << s.lm
+    let total = c.storage.to_i64() * 8
+    if s.channels == 1 { for i in 0..BANDS { d.old[i] = std.f32.max(d.old[i], d.old[BANDS + i]) } }
+    let tell = opus.range.tell(c)
+    let silent = tell >= total || tell == 1 && opus.range.bit(mut c, false, 15)
+    // A packet with nothing left for music counts as used up, even when speech read past its end.
+    if silent { c.total = (c.total.to_i64() + total - opus.range.tell(c)).to_u64() }
+    let pitch = if s.start == 0 && opus.range.tell(c) + 16 <= total { read_pitch(mut c, total) } else { Pitch {} }
+    let short = s.lm > 0 && opus.range.tell(c) + 3 <= total && opus.range.bit(mut c, false, 3)
+    let alone = opus.range.tell(c) + 3 <= total && opus.range.bit(mut c, false, 3)
+    if !alone && d.lost != 0 { doubt(mut d, s) }
+    opus.energy.read_coarse(mut c, mut d.old, s.start, s.end, alone, s.channels, s.lm)
+    let tf: Vec<i64> = Vec.filled(BANDS, 0)
+    tf_changes(mut c, mut tf, s, short, false)
+    let spread = if opus.range.tell(c) + 4 <= total { opus.range.symbol(mut c, 0, SPREAD, 5) } else { opus.pulses.SPREAD_NORMAL }
+    let cap = opus.alloc.caps(s.lm, s.channels)
+    // Reading has no wishes: a boost goes on for as long as the packet says so.
+    let extra: Vec<i64> = Vec.filled(BANDS, 0)
+    let left = boosts(mut c, mut extra, s, cap)
+    let trim = if opus.range.tell_fine(c) + 48 <= left { opus.range.symbol(mut c, 0, TRIM, 7) } else { 5 }
+    let bits = total * 8 - opus.range.tell_fine(c) - 1
+    let guard: i64 = if short && s.lm >= 2 && bits >= (s.lm.to_i64() + 2) * 8 { 8 } else { 0 }
+    let ask = opus.alloc.Ask { start: s.start, end: s.end, channels: s.channels, lm: s.lm, trim: trim.to_i64(), total: bits - guard }
+    let plan = opus.alloc.plan(mut c, ask, extra, cap)
+    let none: Vec<f32> = []
+    opus.energy.fine(mut c, mut d.old, mut none, plan.fine, s.start, s.end, s.channels)
+    let frame = opus.bands.Frame { start: s.start, end: s.end, channels: s.channels, lm: s.lm, short, spread, total: total * 8 - guard, tf }
+    let masks = opus.bands.all(mut c, mut d.job, mut d.x, n, frame, plan)
+    let fill = guard > 0 && opus.range.bits(mut c, 0, 1) == 1
+    opus.energy.last(mut c, mut d.old, mut none, plan, s.start, s.end, s.channels, total - opus.range.tell(c))
+    if fill { fill_gaps(mut d, masks, plan, s) }
+    if silent { for i in 0..s.channels * BANDS { d.old[i] = QUIET } }
+    synthesize(mut d, s, short, silent)
+    after_pitch(mut d, pitch, n)
+    remember(mut d, s, short)
+    d.job.seed = c.rng
+    d.lost = 0
+    out(mut d, n)
+}
+
+/// Gives short blocks that got no pulses some noise, so that they do not drop out.
+priv fn fill_gaps(mut d: Decoder, masks: Vec<u64>, plan: opus.alloc.Plan, s: Span) {
+    let blocks: u64 = 1 << s.lm
+    let seed = d.job.seed
+    for i in s.start..s.end {
+        let width = opus.alloc.width(i).to_u64()
+        let depth = (1 + plan.shape[i].to_u64()) / width >> s.lm
+        let most = 0.5 * std.f32.exp2(-0.125 * depth.to_f64().to_f32())
+        let each = 1.0 / std.f32.sqrt((width << s.lm).to_f64().to_f32())
+        for ch in 0..s.channels {
+            let at = ch * BANDS + i
+            let (p1, p2) = (d.log1[at], d.log2[at])
+            if s.channels == 1 {
+                p1 = std.f32.max(p1, d.log1[BANDS + i])
+                p2 = std.f32.max(p2, d.log2[BANDS + i])
+            }
+            let fell = std.f32.max(0.0, d.old[at] - std.f32.min(p1, p2))
+            let r = 2.0 * std.f32.exp2(0.0 - fell) * (if s.lm == 3 { 1.41421356 } else { 1.0 })
+            let level = std.f32.min(most, r) * each
+            let from = ch * (SHORT << s.lm) + (opus.celt_tables.BANDS[i] << s.lm)
+            let touched = false
+            for k in 0..blocks {
+                if masks[at] & 1 << k != 0 { continue }
+                for j in 0..width {
+                    seed = opus.bands.random(seed)
+                    d.x[from + (j << s.lm) + k] = if seed & 0x8000 != 0 { level } else { 0.0 - level }
+                }
+                touched = true
+            }
+            if touched { opus.pulses.level(mut d.x, from, width << s.lm, 1.0) }
+        }
+    }
+}
+
+/// Gives the bands of channel `ch` their loudness back.
+priv fn loudness(mut d: Decoder, ch: u64, s: Span) {
+    let n = SHORT << s.lm
+    for i in 0..n { d.freq[i] = 0.0 }
+    for i in s.start..s.end {
+        let g = std.f32.exp2(std.f32.min(32.0, d.old[ch * BANDS + i] + opus.celt_tables.MEANS[i]))
+        for k in opus.celt_tables.BANDS[i] << s.lm..opus.celt_tables.BANDS[i + 1] << s.lm { d.freq[k] = g * d.x[ch * n + k] }
+    }
+}
+
+priv fn synthesize(mut d: Decoder, s: Span, short: bool, silent: bool) {
+    let n = SHORT << s.lm
+    let blocks: u64 = if short { 1 << s.lm } else { 1 }
+    let each = n / blocks
+    let plan = if short { 0 } else { s.lm }
+    for ch in 0..2 {
+        let row = ch * ROW
+        for i in 0..PAST - n + OVERLAP { d.past[row + i] = d.past[row + i + n] }
+        if ch < s.channels {
+            loudness(mut d, ch, s)
+            if silent { for i in 0..n { d.freq[i] = 0.0 } }
+        }
+        let at = row + PAST - n
+        for b in 0..blocks { opus.mdct.to_sound(d.plans[plan], d.freq, b, blocks, mut d.past, at + b * each, mut d.work) }
+    }
+}
+
+/// Adds the sound from one pitch period earlier, passing from one pitch to the next over the overlap.
+priv fn comb(mut x: Vec<f32>, at: u64, size: u64, a: Pitch, b: Pitch) {
+    if a.gain == 0.0 && b.gain == 0.0 { return }
+    let t0 = std.num.max(a.period, MIN_PERIOD)
+    let t1 = std.num.max(b.period, MIN_PERIOD)
+    let same = a.gain == b.gain && t0 == t1 && a.tapset == b.tapset
+    let turn = if same { 0 } else { OVERLAP }
+    for i in 0..turn {
+        let w = opus.celt_tables.WINDOW[i]
+        let f = w * w
+        let p = at + i
+        x[p] = x[p] + (1.0 - f) * a.gain * tap(x, p, t0, a.tapset) + f * b.gain * tap(x, p, t1, b.tapset)
+    }
+    if b.gain == 0.0 { return }
+    let g0 = b.gain * TAPS[3 * b.tapset]
+    let g1 = b.gain * TAPS[3 * b.tapset + 1]
+    let g2 = b.gain * TAPS[3 * b.tapset + 2]
+    for p in at + turn..at + size {
+        let q = p - t1
+        x[p] = x[p] + g0 * x[q] + g1 * (x[q + 1] + x[q - 1]) + g2 * (x[q + 2] + x[q - 2])
+    }
+}
+
+priv fn tap(x: Vec<f32>, p: u64, period: u64, tapset: u64) -> f32 {
+    let q = p - period
+    TAPS[3 * tapset] * x[q] + TAPS[3 * tapset + 1] * (x[q + 1] + x[q - 1]) + TAPS[3 * tapset + 2] * (x[q + 2] + x[q - 2])
+}
+
+priv fn after_pitch(mut d: Decoder, next: Pitch, n: u64) {
+    for ch in 0..2 {
+        let at = ch * ROW + PAST - n
+        comb(mut d.past, at, SHORT, d.pitch_before, d.pitch)
+        if n > SHORT { comb(mut d.past, at + SHORT, n - SHORT, d.pitch, next) }
+    }
+    d.pitch_before = if n > SHORT { next } else { d.pitch }
+    d.pitch = next
+}
+
+priv fn remember(mut d: Decoder, s: Span, short: bool) {
+    if s.channels == 1 { for i in 0..BANDS { d.old[BANDS + i] = d.old[i] } }
+    let rise = 0.001 * std.num.min(160, d.lost + (1 << s.lm)).to_f64().to_f32()
+    for i in 0..2 * BANDS {
+        if short {
+            d.log1[i] = std.f32.min(d.log1[i], d.old[i])
+        } else {
+            d.log2[i] = d.log1[i]
+            d.log1[i] = d.old[i]
+        }
+        d.floor[i] = std.f32.min(d.floor[i] + rise, d.old[i])
+        if i % BANDS < s.start || i % BANDS >= s.end {
+            d.old[i] = 0.0
+            d.log1[i] = QUIET
+            d.log2[i] = QUIET
+        }
+    }
+}
+
+priv fn out(mut d: Decoder, n: u64) -> Vec<f32> {
+    let pcm: Vec<f32> = Vec.with_capacity(2 * n)
+    let l = d.emphasis[0]
+    let r = d.emphasis[1]
+    let at = PAST - n
+    for i in at..PAST {
+        let a = d.past[i] + l
+        let b = d.past[ROW + i] + r
+        l = PREEMPHASIS * a
+        r = PREEMPHASIS * b
+        pcm.push(a / 32768.0)
+        pcm.push(b / 32768.0)
+    }
+    d.emphasis = [l, r]
+    pcm
+}
+
+/// Bridges a missing frame with noise as loud as what came before, a little quieter each time.
+pub fn conceal(mut d: Decoder, start: u64, end: u64, lm: u64) -> Vec<f32> {
+    let n = SHORT << lm
+    let s = Span { start, end, channels: 2, lm }
+    let fall: f32 = if d.lost == 0 { 1.5 } else { 0.5 }
+    for ch in 0..2 {
+        for i in start..end {
+            let at = ch * BANDS + i
+            d.old[at] = std.f32.max(d.floor[at], d.old[at] - fall)
+            let from = ch * n + (opus.celt_tables.BANDS[i] << lm)
+            let size = opus.alloc.width(i).to_u64() << lm
+            for k in from..from + size {
+                d.job.seed = opus.bands.random(d.job.seed)
+                d.x[k] = opus.bands.signed12(d.job.seed)
+            }
+            opus.pulses.level(mut d.x, from, size, 1.0)
+        }
+    }
+    synthesize(mut d, s, false, false)
+    d.lost = std.num.min(10000, d.lost + (1 << lm))
+    out(mut d, n)
+}

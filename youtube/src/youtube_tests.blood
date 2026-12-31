@@ -1,0 +1,177 @@
+namespace youtube.youtube_tests
+
+const ID: str = "dQw4w9WgXcQ"
+const SOUND: str = "https://rr1---sn-x.googlevideo.com/videoplayback?itag=251"
+
+priv fn json(s: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(s)? }
+
+priv fn kind(s: str) -> str {
+    match youtube.address.read(s) {
+        .Search { words, count } => "search $count $words",
+        .Video { id } => "video $id",
+        .Playlist { id } => "playlist $id",
+        .Mix { id, video } => "mix $id $video",
+        .Unknown => "unknown",
+    }
+}
+
+test "addresses_are_understood" {
+    for form in [
+        ID, "https://www.youtube.com/watch?v=$ID", "http://youtube.com/watch?a=b&v=$ID#t=3", "https://youtu.be/$ID?si=abc",
+        "https://m.youtube.com/shorts/$ID", "https://youtube.com/live/$ID?x=1", "https://www.youtube.com/watch?v=$ID&list=LLabc",
+    ] { assert kind(form) == "video $ID" }
+    assert kind("https://www.youtube.com/playlist?list=PL12") == "playlist PL12"
+    assert kind("https://music.youtube.com/watch?v=$ID&list=PL12") == "playlist PL12"
+    assert kind("https://www.youtube.com/watch?v=$ID&list=RD$ID") == "mix RD$ID $ID"
+    assert kind("https://www.youtube.com/playlist?list=RD$ID") == "mix RD$ID $ID"
+    assert kind("ytsearch10: arijit singh ") == "search 10 arijit singh"
+    assert kind("ytsearch:a:b") == "search 1 a:b" && kind("ytsearch999:a") == "search 50 a"
+    for bad in [
+        "", "x", "ytsearch5:", "https://example.com/watch?v=$ID", "https://youtube.com.evil.org/watch?v=$ID",
+        "https://www.youtube.com/watch?v=short", "https://www.youtube.com/playlist?list=WL", "https://www.youtube.com/playlist?list=a%26b",
+    ] { assert kind(bad) == "unknown" }
+}
+
+test "clock_texts_become_seconds" {
+    assert youtube.page.seconds("4:20") == 260 && youtube.page.seconds("1:00:01") == 3601
+    assert youtube.page.seconds("") == 0 && youtube.page.seconds("SHORTS") == 0
+}
+
+const FOUND: str = """
+    {"contents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[
+      {"adSlotRenderer":{}},
+      {"compactVideoRenderer":{"videoId":"live","title":{"runs":[{"text":"no length"}]}}},
+      {"compactVideoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Tum Hi Ho"}]},"longBylineText":{"runs":[{"text":"T-Series"}]},
+        "lengthText":{"runs":[{"text":"4:22"}]},"viewCountText":{"runs":[{"text":"1,234,567 views"}]}}},
+      {"compactVideoRenderer":{"videoId":"b","title":{"simpleText":"B"},"lengthText":{"simpleText":"1:01"}}}
+    ]}}]}}}
+    """
+
+const PLAYLIST: str = """
+    {"header":{"playlistHeaderRenderer":{"title":{"runs":[{"text":"Mine"}]}}},"contents":{"singleColumnBrowseResultsRenderer":{"tabs":[
+      {"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"playlistVideoListRenderer":{"contents":[
+        {"playlistVideoRenderer":{"videoId":"one","isPlayable":true,"title":{"runs":[{"text":"One"}]},"shortBylineText":{"runs":[{"text":"A"}]},"lengthSeconds":"61"}},
+        {"playlistVideoRenderer":{"videoId":"gone","title":{"runs":[{"text":"[Deleted video]"}]}}}
+      ],"continuations":[{"nextContinuationData":{"continuation":"NEXT"}}]}}]}}}}]}}}
+    """
+
+const PLAYLIST_2: str = """
+    {"continuationContents":{"playlistVideoListContinuation":{"contents":[
+      {"playlistVideoRenderer":{"videoId":"two","isPlayable":true,"title":{"simpleText":"Two"},"shortBylineText":{"runs":[{"text":"B"}]},"lengthSeconds":"5"}}]}}}
+    """
+
+const MIX: str = """
+    {"contents":{"singleColumnWatchNextResults":{"playlist":{"playlist":{"title":"Mix - X","contents":[
+      {"playlistPanelVideoRenderer":{"videoId":"m","title":{"runs":[{"text":"M"}]},"longBylineText":{"runs":[{"text":"C"}]},"lengthText":{"runs":[{"text":"0:10"}]}}}]}}}}}
+    """
+
+priv fn format(url: str, bitrate: u64, bytes: u64, more: str) -> str {
+    "{\"mimeType\":\"audio/webm; codecs=\\\"opus\\\"\",\"url\":\"$url\",\"bitrate\":$bitrate,\"contentLength\":\"$bytes\"$more}"
+}
+
+priv fn player(status: str, formats: str) -> str {
+    "{\"playabilityStatus\":$status,\"videoDetails\":{\"videoId\":\"$ID\",\"title\":\"Song\",\"author\":\"Band\",\"lengthSeconds\":\"200\",\"viewCount\":\"9\"},\"streamingData\":{\"adaptiveFormats\":[$formats]}}"
+}
+
+const OK: str = "{\"status\":\"OK\"}"
+
+priv fn picked(status: str, formats: str) -> str fails { std.json.Bad } {
+    match try youtube.page.sound(json(player(status, formats))?) {
+        .Ok(s) => "${s.url} ${s.bytes}",
+        .Err(e) => e.why.clone(),
+    }
+}
+
+test "the_best_opus_sound_is_picked" {
+    let aac = "{\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"url\":\"$SOUND-aac\",\"bitrate\":999999,\"contentLength\":\"9\"}"
+    let low = format("$SOUND-low", 50, 1, "")
+    let high = format("$SOUND-high", 160, 2, "")
+    let even = format("$SOUND-even", 170, 3, ",\"isDrc\":true")
+    assert picked(OK, "$aac,$low,$even,$high")? == "$SOUND-high 2"
+    let dub = format("$SOUND-dub", 200, 4, ",\"audioTrack\":{\"displayName\":\"Hindi\",\"audioIsDefault\":true}")
+    let own = format("$SOUND-own", 100, 5, ",\"audioTrack\":{\"displayName\":\"English original\",\"audioIsDefault\":false}")
+    assert picked(OK, "$dub,$own")? == "$SOUND-own 5"
+    assert picked(OK, aac)?.contains("no Opus sound")
+    // Sound is only ever fetched from YouTube's own servers.
+    for bad in ["http://a.googlevideo.com/x", "https://evil.org/.googlevideo.com", "https://evil.org#.googlevideo.com/", "https://u@a.googlevideo.com/"] {
+        assert picked(OK, format(bad, 1, 1, ""))?.contains("no Opus sound")
+    }
+}
+
+test "refusals_say_why" {
+    assert picked("{\"status\":\"ERROR\",\"reason\":\"Video unavailable\"}", "")? == "Video unavailable"
+    assert picked("{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"This video is private\"}", "")?.contains("This video is private")
+    assert picked("{}", "")?.contains("did not say")
+}
+
+test "lists_have_yt_dlps_shape" {
+    let found = youtube.page.search(json(FOUND)?)
+    assert found.len() == 2 && found[0].id == ID && found[0].author == "T-Series" && found[0].views == 1_234_567
+    assert youtube.tool.page("x", found.slice(0, 1)).encode() == "{\"title\":\"x\",\"entries\":[{\"id\":\"$ID\",\"title\":\"Tum Hi Ho\",\"channel\":\"T-Series\",\"duration\":262,\"view_count\":1234567,\"live_status\":\"not_live\"}]}"
+}
+
+test "playlists_and_mixes_are_read" {
+    let first = youtube.page.playlist(json(PLAYLIST)?)?
+    assert first.title == "Mine" && first.more == .Some("NEXT") && first.videos.len() == 1 && first.videos[0].length_s == 61
+    let second = youtube.page.playlist(json(PLAYLIST_2)?)?
+    assert second.more.is_none() && second.videos.len() == 1 && second.videos[0].title == "Two"
+    let mix = youtube.page.mix(json(MIX)?)
+    assert mix.title == "Mix - X" && mix.videos.len() == 1 && mix.videos[0].author == "C"
+    let wrong = json("{\"alerts\":[{\"alertRenderer\":{\"type\":\"ERROR\",\"text\":{\"runs\":[{\"text\":\"The playlist does not exist.\"}]}}}]}")?
+    assert (try youtube.page.playlist(wrong)).is_err()
+}
+
+const TOTAL: u64 = 300_000
+
+priv fn sound_of(size: u64) -> Vec<u8> { [(i % 251).to_u8() for i in 0..size] }
+
+priv fn session() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_post("/youtubei/v1/visitor_id", 200, "{\"responseContext\":{\"visitorData\":\"me\"}}")
+    http.ClientStubCtrl.on_post("/youtubei/v1/player", 200, player(OK, format(SOUND, 1, TOTAL, "")))
+    let first = sound_of(TOTAL).slice(0, 262_144)
+    http.ClientStubCtrl.on_bytes(.Get, .Target { target: "/videoplayback?itag=251&range=0-262143" }, 200, first)
+}
+
+test "sound_is_fetched_piece_by_piece" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        session()
+        let rest = sound_of(TOTAL).slice(262_144, TOTAL)
+        http.ClientStubCtrl.on_bytes(.Get, .Target { target: "/videoplayback?itag=251&range=262144-299999" }, 200, rest)
+        let got: Vec<u8> = []
+        youtube.tool.fetch<std.sys.IoError>(ID) { bytes => got.push_bytes(bytes) }?
+        assert got == sound_of(TOTAL)
+        assert http.ClientStubCtrl.requests()[1].headers.get("X-Goog-Visitor-Id") == .Some("me")
+    }
+}
+
+test "a_piece_that_keeps_failing_ends_the_sound" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        session()
+        http.ClientStubCtrl.on_get("/videoplayback", 403, "")
+        let got: Vec<u8> = []
+        let why = try {
+            youtube.tool.fetch<std.sys.IoError>(ID) { bytes => got.push_bytes(bytes) }?
+            "it must not succeed"
+        } catch {
+            youtube.page.Trouble { why, .. } => why.clone(),
+        }
+        assert why.contains("403") && why.contains("only 256 of 292 KiB") && got.len() == 262_144
+        // An address and a piece that worked, then two tries with one new address.
+        assert http.ClientStubCtrl.request_count() == 2 + 1 + 2 + 2
+    }
+}
+
+test "a_broken_connection_is_waited_for" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        session()
+        http.ClientStubCtrl.on_error(.Get, .Prefix { prefix: "/videoplayback" }, .Transport { detail: "gone" })
+        let got: Vec<u8> = []
+        let why = try {
+            youtube.tool.fetch<std.sys.IoError>(ID) { bytes => got.push_bytes(bytes) }?
+            "it must not succeed"
+        } catch { youtube.page.Trouble { why, .. } => why.clone() }
+        assert why.contains("cannot reach YouTube") && got.len() == 262_144
+        // An address and a piece that worked, then seven tries, all with that address.
+        assert http.ClientStubCtrl.request_count() == 2 + 1 + 7
+    }
+}

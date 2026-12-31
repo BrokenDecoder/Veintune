@@ -1,0 +1,602 @@
+/// One member's view of an MLS group (RFC 9420 sections 8, 11 and 12), for the part of MLS that
+/// DAVE uses: adds and removes proposed by the voice gateway, and commits that name them.
+///
+/// Nothing here changes in place: a commit or a welcome answers with the next group.
+namespace voice.mls_group
+
+const VERSION: u16 = 1
+const CIPHER_SUITE: u16 = 2
+const RATCHET_TREE: u64 = 2
+const EXTERNAL_SENDERS: u64 = 5
+const PATH_LABEL: str = "UpdatePathNode"
+
+/// The secrets of one epoch.
+struct Secrets {
+    init: Vec<u8>,
+    confirm: Vec<u8>,
+    membership: Vec<u8>,
+    exporter: Vec<u8>,
+    authenticator: Vec<u8>,
+}
+
+/// The private key of a tree node this member knows.
+struct Held { node: u64, pair: voice.p256.KeyPair }
+
+pub struct Group {
+    group_id: Vec<u8>,
+    epoch: u64,
+    tree: voice.mls_tree.Tree,
+    /// The encoded extension list: the voice gateway as the one external sender.
+    extensions: Vec<u8>,
+    /// The confirmed transcript hash of this epoch, and the interim one for the next.
+    confirmed: Vec<u8>,
+    interim: Vec<u8>,
+    secrets: Secrets,
+    /// This member's leaf index.
+    me: u64,
+    held: Vec<Held>,
+    signer: voice.p256.KeyPair,
+}
+
+/// A commit this member made, and the group it leads to if the gateway picks it.
+pub struct Made { message: Vec<u8>, welcome: Option<Vec<u8>>, next: Group }
+
+/// What a member must keep to open a welcome.
+pub struct Joiner {
+    signer: voice.p256.KeyPair,
+    init: voice.p256.KeyPair,
+    leaf_key: voice.p256.KeyPair,
+    package: voice.mls_message.KeyPackage,
+}
+
+// Contexts and secrets.
+
+/// The extension list that names the voice gateway as the only external sender.
+pub fn extensions_for(gateway: voice.mls_message.ExternalSender) -> Vec<u8> {
+    let list = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut list, gateway.raw)
+    let one = std.bytes.Bytes.new()
+    one.push_u16_be(EXTERNAL_SENDERS.to_u16())
+    voice.codec.push_vec(mut one, list)
+    let out = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut out, one)
+    voice.codec.done(move out)
+}
+
+/// The encoded GroupContext.
+priv fn context(group_id: [u8], epoch: u64, tree_hash: [u8], confirmed: [u8], extensions: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(VERSION)
+    out.push_u16_be(CIPHER_SUITE)
+    voice.codec.push_vec(mut out, group_id)
+    out.push_u64_be(epoch)
+    voice.codec.push_vec(mut out, tree_hash)
+    voice.codec.push_vec(mut out, confirmed)
+    out.push_bytes(extensions)
+    voice.codec.done(move out)
+}
+
+priv fn context_of(g: Group) -> Vec<u8> {
+    context(g.group_id, g.epoch, voice.mls_tree.tree_hash(g.tree), g.confirmed, g.extensions)
+}
+
+priv fn epoch_secrets(epoch_secret: [u8]) -> Secrets fails { voice.codec.Refused } {
+    Secrets {
+        init: voice.mls_crypto.derive(epoch_secret, "init")?,
+        confirm: voice.mls_crypto.derive(epoch_secret, "confirm")?,
+        membership: voice.mls_crypto.derive(epoch_secret, "membership")?,
+        exporter: voice.mls_crypto.derive(epoch_secret, "exporter")?,
+        authenticator: voice.mls_crypto.derive(epoch_secret, "authentication")?,
+    }
+}
+
+/// The secrets a joiner secret leads to, and the one that seals the welcome.
+struct Entered { secrets: Secrets, welcome: Vec<u8> }
+
+/// DAVE uses no pre-shared keys, so `psk` is zeros outside the published test values.
+fn enter(joiner: [u8], psk: [u8], context: [u8]) -> Entered fails { voice.codec.Refused } {
+    let member = voice.mls_crypto.extract(joiner, psk)
+    let epoch = voice.mls_crypto.expand(member, "epoch", context, voice.mls_crypto.HASH_LEN)?
+    Entered { secrets: epoch_secrets(epoch)?, welcome: voice.mls_crypto.derive(member, "welcome")? }
+}
+
+fn joiner_secret(init: [u8], commit_secret: [u8], context: [u8]) -> Vec<u8> fails { voice.codec.Refused } {
+    voice.mls_crypto.expand(voice.mls_crypto.extract(init, commit_secret), "joiner", context, voice.mls_crypto.HASH_LEN)?
+}
+
+priv fn interim_hash(confirmed: [u8], tag: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(confirmed)
+    voice.codec.push_vec(mut out, tag)
+    voice.mls_crypto.hash(out)
+}
+
+priv fn confirmed_hash(interim: [u8], content: [u8], signature: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(interim)
+    out.push_bytes(voice.mls_message.transcript_part(content, signature))
+    voice.mls_crypto.hash(out)
+}
+
+/// MLS-Exporter: a secret for use outside MLS.
+pub fn export(g: Group, label: str, context: [u8], len: u64) -> Vec<u8> fails { voice.codec.Refused } {
+    export_from(g.secrets.exporter, label, context, len)?
+}
+
+fn export_from(exporter: [u8], label: str, context: [u8], len: u64) -> Vec<u8> fails { voice.codec.Refused } {
+    let base = voice.mls_crypto.derive(exporter, label)?
+    voice.mls_crypto.expand(base, "exported", voice.mls_crypto.hash(context), len)?
+}
+
+/// The value members compare to know they are in the same group.
+pub fn authenticator(g: Group) -> Vec<u8> { g.secrets.authenticator.clone() }
+
+// Starting out.
+
+/// Keys and a key package for joining a group. The voice gateway takes each package once.
+pub fn prepare(signer: voice.p256.KeyPair, identity: [u8]) -> Joiner needs { std.sys.Random } fails { voice.codec.Refused } {
+    let init = voice.mls_crypto.key_pair(voice.mls_crypto.random(voice.mls_crypto.HASH_LEN)?)?
+    let leaf_key = voice.mls_crypto.key_pair(voice.mls_crypto.random(voice.mls_crypto.HASH_LEN)?)?
+    let leaf = voice.mls_tree.make_leaf(signer, leaf_key.public, identity, .None, [], 0)?
+    let package = voice.mls_message.make_key_package(signer, init.public, leaf)
+    Joiner { signer: signer.clone(), init, leaf_key, package }
+}
+
+/// A group with only this member in it.
+pub fn create(j: Joiner, group_id: [u8], gateway: voice.mls_message.ExternalSender) -> Group
+    needs { std.sys.Random } fails { voice.codec.Refused } {
+    let tree = voice.mls_tree.Tree { nodes: [.Leaf { leaf: j.package.leaf.clone() }] }
+    let secrets = epoch_secrets(voice.mls_crypto.random(voice.mls_crypto.HASH_LEN)?)?
+    let tag = voice.mls_crypto.mac(secrets.confirm, [])
+    Group {
+        group_id: group_id.to_vec(), epoch: 0, tree, extensions: extensions_for(gateway), confirmed: [],
+        interim: interim_hash([], tag), secrets, me: 0,
+        held: [Held { node: 0, pair: j.leaf_key.clone() }], signer: j.signer.clone(),
+    }
+}
+
+// Applying proposals.
+
+struct Joined { index: u64, package: voice.mls_message.KeyPackage }
+
+struct Applied { tree: voice.mls_tree.Tree, joined: Vec<Joined>, removes: bool }
+
+/// Refuses two members who share a user or a key.
+priv fn check_unique(tree: voice.mls_tree.Tree) fails { voice.codec.Refused } {
+    let users: Set<Vec<u8>> = Set.new()
+    let keys: Set<Vec<u8>> = Set.new()
+    for (_, leaf) in voice.mls_tree.members(tree) {
+        if !users.insert(leaf.identity.clone()) { fail voice.codec.refused("a user is in the group twice") }
+        if !keys.insert(leaf.signature_key.clone()) || !keys.insert(leaf.encryption_key.clone()) {
+            fail voice.codec.refused("two members share a key")
+        }
+    }
+}
+
+/// The tree after some proposals. Removes come first, as MLS orders them.
+priv fn apply(g: Group, proposals: Vec<voice.mls_message.Proposal>) -> Applied fails { voice.codec.Refused } {
+    let tree = g.tree.clone()
+    let removes = false
+    for p in proposals {
+        if p.change is .Remove { index } {
+            if voice.mls_tree.leaf_at(tree, index).is_none() { fail voice.codec.refused("a removed member is not in the group") }
+            tree = voice.mls_tree.remove(tree, index)
+            removes = true
+        }
+    }
+    let joined: Vec<Joined> = []
+    for p in proposals {
+        if p.change is .Add { package } {
+            let (next, index) = voice.mls_tree.add(tree, package.leaf)
+            tree = next
+            joined.push(Joined { index, package: package.clone() })
+        }
+    }
+    check_unique(tree)?
+    Applied { tree, joined, removes }
+}
+
+/// Refuses a change that takes this member out of the group.
+priv fn check_present(g: Group, tree: voice.mls_tree.Tree) fails { voice.codec.Refused } {
+    let before = voice.mls_tree.leaf_at(g.tree, g.me)
+    let after = voice.mls_tree.leaf_at(tree, g.me)
+    if before is .Some(a) && after is .Some(b) {
+        if a.raw == b.raw { return }
+    }
+    fail voice.codec.refused("this member was removed")
+}
+
+priv fn joined_nodes(joined: Vec<Joined>) -> Vec<u64> { joined.map { j => 2 * j.index } }
+
+/// The nodes a step's secret is sealed for: the other side, less those who only now join.
+priv fn receivers(tree: voice.mls_tree.Tree, step: voice.mls_tree.Step, joined: Vec<Joined>) -> Vec<u64> {
+    let new = joined_nodes(joined)
+    voice.mls_tree.resolution(tree, step.other).filter { x => !new.contains(x) }
+}
+
+// Committing.
+
+/// New keys for this member's path.
+struct Rekeyed {
+    tree: voice.mls_tree.Tree,
+    held: Vec<Held>,
+    steps: Vec<voice.mls_tree.Step>,
+    secrets: Vec<Vec<u8>>,
+    commit_secret: Vec<u8>,
+    leaf: voice.mls_tree.Leaf,
+}
+
+fn node_pair(path_secret: [u8]) -> voice.p256.KeyPair fails { voice.codec.Refused } {
+    voice.mls_crypto.key_pair(voice.mls_crypto.derive(path_secret, "node")?)?
+}
+
+priv fn rekey(g: Group, tree: voice.mls_tree.Tree) -> Rekeyed needs { std.sys.Random } fails { voice.codec.Refused } {
+    let steps = voice.mls_tree.path(tree, g.me)
+    let leaf_pair = voice.mls_crypto.key_pair(voice.mls_crypto.random(voice.mls_crypto.HASH_LEN)?)?
+    let held: Vec<Held> = [Held { node: 2 * g.me, pair: leaf_pair.clone() }]
+    let secrets: Vec<Vec<u8>> = []
+    let keys: Vec<Vec<u8>> = []
+    let secret = voice.mls_crypto.random(voice.mls_crypto.HASH_LEN)?
+    for step in steps {
+        let pair = node_pair(secret)?
+        keys.push(pair.public.to_vec())
+        held.push(Held { node: step.node, pair })
+        secrets.push(secret.clone())
+        secret = voice.mls_crypto.derive(secret, "path")?
+    }
+    let (changed, parent_hash) = voice.mls_tree.with_path(tree, g.me, steps, keys)
+    let .Some(old) = voice.mls_tree.leaf_at(tree, g.me) else { fail voice.codec.refused("this member was removed") }
+    let leaf = voice.mls_tree.make_leaf(g.signer, leaf_pair.public, old.identity, .Some(parent_hash), g.group_id, g.me)?
+    Rekeyed { tree: voice.mls_tree.with_leaf(changed, g.me, leaf), held, steps, secrets, commit_secret: secret, leaf }
+}
+
+/// The encoded UpdatePath: each step's new key, and its secret sealed for the other side.
+priv fn seal_path(r: Rekeyed, joined: Vec<Joined>, context: [u8]) -> Vec<u8>
+    needs { std.sys.Random } fails { voice.codec.Refused } {
+    let nodes = std.bytes.Bytes.new()
+    for i in 0..r.steps.len() {
+        voice.codec.push_vec(mut nodes, r.held[i + 1].pair.public)
+        let list = std.bytes.Bytes.new()
+        for x in receivers(r.tree, r.steps[i], joined) {
+            list.push_bytes(voice.mls_crypto.seal(voice.mls_tree.key_of(r.tree, x), PATH_LABEL, context, r.secrets[i])?)
+        }
+        voice.codec.push_vec(mut nodes, list)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(r.leaf.raw)
+    voice.codec.push_vec(mut out, nodes)
+    voice.codec.done(move out)
+}
+
+/// The lowest step above both this member and leaf `index`.
+priv fn meeting(steps: Vec<voice.mls_tree.Step>, index: u64) -> Option<u64> {
+    for i in 0..steps.len() {
+        if voice.mls_tree.covers(steps[i].node, 2 * index) { return .Some(i) }
+    }
+    .None
+}
+
+/// The welcome for everyone a commit adds, with the whole tree inside.
+priv fn welcome(
+    g: Group, joined: Vec<Joined>, rekeyed: Option<Rekeyed>, joiner: [u8], welcome_secret: [u8], tag: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { voice.codec.Refused } {
+    let info = std.bytes.Bytes.new()
+    info.push_bytes(context_of(g))
+    let tree = std.bytes.Bytes.new()
+    tree.push_u16_be(RATCHET_TREE.to_u16())
+    voice.codec.push_vec(mut tree, voice.mls_tree.encode(g.tree))
+    voice.codec.push_vec(mut info, tree)
+    voice.codec.push_vec(mut info, tag)
+    info.push_u32_be(g.me.to_u32())
+    voice.codec.push_vec(mut info, voice.mls_crypto.sign(g.signer, "GroupInfoTBS", info.view_of().to_vec()))
+    let sealed = std.bytes.Bytes.new()
+    let locked = try std.crypto.aes_gcm_seal(
+        voice.mls_crypto.expand(welcome_secret, "key", [], voice.mls_crypto.KEY_LEN)?,
+        voice.mls_crypto.expand(welcome_secret, "nonce", [], voice.mls_crypto.NONCE_LEN)?, [], info, mut sealed,
+    )
+    if locked.is_err() { fail voice.codec.refused("the group information cannot be sealed") }
+    let list = std.bytes.Bytes.new()
+    for j in joined {
+        let secrets = std.bytes.Bytes.new()
+        voice.codec.push_vec(mut secrets, joiner)
+        match rekeyed {
+            .Some(r) => {
+                let .Some(at) = meeting(r.steps, j.index) else { fail voice.codec.refused("a new member is off the path") }
+                secrets.push_byte(1)
+                voice.codec.push_vec(mut secrets, r.secrets[at])
+            },
+            .None => secrets.push_byte(0),
+        }
+        voice.codec.push_vec(mut secrets, [])
+        voice.codec.push_vec(mut list, voice.mls_message.key_package_reference(j.package))
+        list.push_bytes(voice.mls_crypto.seal(j.package.init_key, "Welcome", sealed, secrets)?)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(CIPHER_SUITE)
+    voice.codec.push_vec(mut out, list)
+    voice.codec.push_vec(mut out, sealed)
+    voice.codec.done(move out)
+}
+
+/// Commits every given proposal. The group itself stays as it is until the gateway picks a commit.
+pub fn commit(g: Group, proposals: Vec<voice.mls_message.Proposal>) -> Made
+    needs { std.sys.Random } fails { voice.codec.Refused } {
+    let applied = apply(g, proposals)?
+    check_present(g, applied.tree)?
+    // Only a commit that just adds may leave its keys as they are.
+    let rekeyed: Option<Rekeyed> = if applied.removes || proposals.is_empty() { .Some(rekey(g, applied.tree)?) } else { .None }
+    let tree = match rekeyed { .Some(r) => r.tree.clone(), .None => applied.tree.clone() }
+    let tree_hash = voice.mls_tree.tree_hash(tree)
+    let path: Option<Vec<u8>> = match rekeyed {
+        .Some(r) => .Some(seal_path(r, applied.joined, context(g.group_id, g.epoch + 1, tree_hash, g.confirmed, g.extensions))?),
+        .None => .None,
+    }
+    let content = voice.mls_message.commit_content(g.group_id, g.epoch, g.me, proposals.map { p => p.reference.clone() }, path)
+    let here = context_of(g)
+    let signature = voice.mls_crypto.sign(g.signer, "FramedContentTBS", voice.mls_message.signed_content(content, here))
+    let confirmed = confirmed_hash(g.interim, content, signature)
+    let ahead = context(g.group_id, g.epoch + 1, tree_hash, confirmed, g.extensions)
+    let commit_secret = match rekeyed { .Some(r) => r.commit_secret.clone(), .None => voice.mls_crypto.zeros() }
+    let joiner = joiner_secret(g.secrets.init, commit_secret, ahead)?
+    let entered = enter(joiner, voice.mls_crypto.zeros(), ahead)?
+    let tag = voice.mls_crypto.mac(entered.secrets.confirm, confirmed)
+    let membership = voice.mls_crypto.mac(g.secrets.membership, voice.mls_message.tagged_content(content, here, signature, tag))
+    let next = Group {
+        epoch: g.epoch + 1, tree, interim: interim_hash(confirmed, tag), confirmed, secrets: entered.secrets,
+        held: match rekeyed { .Some(r) => r.held.clone(), .None => still_held(g.held, applied.tree) }, ..g.clone()
+    }
+    let greeting: Option<Vec<u8>> = if applied.joined.is_empty() { .None } else {
+        .Some(welcome(next, applied.joined, rekeyed, joiner, entered.welcome, tag)?)
+    }
+    Made { message: voice.mls_message.commit_message(content, signature, tag, membership), welcome: greeting, next }
+}
+
+/// The private keys that still fit the tree.
+priv fn still_held(held: Vec<Held>, tree: voice.mls_tree.Tree) -> Vec<Held> {
+    held.filter { h => h.node < tree.nodes.len() && std.bytes.eq(voice.mls_tree.key_of(tree, h.node), h.pair.public) }
+}
+
+// Following someone else's commit.
+
+/// Climbs from a step whose secret is known to the top, checking every public key on the way.
+struct Climbed { held: Vec<Held>, commit_secret: Vec<u8> }
+
+priv fn climb(steps: Vec<voice.mls_tree.Step>, from: u64, secret: [u8], tree: voice.mls_tree.Tree) -> Climbed
+    fails { voice.codec.Refused } {
+    let held: Vec<Held> = []
+    let current = secret.to_vec()
+    for i in from..steps.len() {
+        let pair = node_pair(current)?
+        if !std.bytes.eq(pair.public, voice.mls_tree.key_of(tree, steps[i].node)) {
+            fail voice.codec.refused("a path secret does not lead to its public key")
+        }
+        held.push(Held { node: steps[i].node, pair })
+        current = voice.mls_crypto.derive(current, "path")?
+    }
+    Climbed { held, commit_secret: current }
+}
+
+/// Finds and opens the path secret meant for this member.
+priv fn open_path(
+    g: Group, held: Vec<Held>, tree: voice.mls_tree.Tree, steps: Vec<voice.mls_tree.Step>, joined: Vec<Joined>,
+    path: voice.mls_message.UpdatePath, context: [u8],
+) -> Climbed fails { voice.codec.Refused } {
+    let .Some(at) = meeting(steps, g.me) else { fail voice.codec.refused("a path does not reach this member") }
+    let targets = receivers(tree, steps[at], joined)
+    if targets.len() != path.nodes[at].secrets.len() { fail voice.codec.refused("a path has the wrong number of secrets") }
+    for i in 0..targets.len() {
+        for h in held {
+            if h.node != targets[i] { continue }
+            let sealed = path.nodes[at].secrets[i].clone()
+            let secret = voice.mls_crypto.open(h.pair, PATH_LABEL, context, sealed.enc, sealed.body)?
+            return climb(steps, at, secret, tree)?
+        }
+    }
+    fail voice.codec.refused("no key opens the path")
+}
+
+struct Moved { tree: voice.mls_tree.Tree, held: Vec<Held>, commit_secret: Vec<u8> }
+
+/// Puts a committer's new path in the tree and learns this member's part of it.
+fn follow_path(g: Group, applied: Applied, sender: u64, path: voice.mls_message.UpdatePath) -> Moved
+    fails { voice.codec.Refused } {
+    let steps = voice.mls_tree.path(applied.tree, sender)
+    if steps.len() != path.nodes.len() { fail voice.codec.refused("a path has the wrong length") }
+    let .Some(old) = voice.mls_tree.leaf_at(applied.tree, sender) else { fail voice.codec.refused("the committer was removed") }
+    let leaf = path.leaf.clone()
+    if leaf.source != voice.mls_tree.FROM_COMMIT { fail voice.codec.refused("a path holds another kind of leaf") }
+    if leaf.identity != old.identity || leaf.signature_key != old.signature_key {
+        fail voice.codec.refused("a commit changes who its maker is")
+    }
+    if leaf.encryption_key == old.encryption_key { fail voice.codec.refused("a commit keeps its maker's old key") }
+    voice.mls_tree.check_leaf(leaf, g.group_id, sender)?
+    let (changed, parent_hash) = voice.mls_tree.with_path(applied.tree, sender, steps, path.nodes.map { n => n.key.clone() })
+    if leaf.parent_hash != parent_hash { fail voice.codec.refused("a commit's parent hash is wrong") }
+    let tree = voice.mls_tree.with_leaf(changed, sender, leaf)
+    check_unique(tree)?
+    let ahead = context(g.group_id, g.epoch + 1, voice.mls_tree.tree_hash(tree), g.confirmed, g.extensions)
+    let kept = still_held(g.held, applied.tree)
+    let climbed = open_path(g, kept, tree, steps, applied.joined, path, ahead)?
+    let held = still_held(kept, tree)
+    for h in climbed.held { held.push(h.clone()) }
+    Moved { tree, held, commit_secret: climbed.commit_secret }
+}
+
+/// The proposals a commit names: exactly those that were cached.
+priv fn check_coverage(references: Vec<Vec<u8>>, proposals: Vec<voice.mls_message.Proposal>) fails { voice.codec.Refused } {
+    let named: Set<Vec<u8>> = Set.new()
+    for r in references { let _ = named.insert(r.clone()) }
+    if named.len() != references.len() || references.len() != proposals.len() {
+        fail voice.codec.refused("a commit does not cover the proposals")
+    }
+    for p in proposals {
+        if !named.contains(p.reference) { fail voice.codec.refused("a commit names other proposals") }
+    }
+}
+
+/// The proposals in the order a commit names them, which decides who gets which leaf.
+priv fn in_order(references: Vec<Vec<u8>>, proposals: Vec<voice.mls_message.Proposal>) -> Vec<voice.mls_message.Proposal> {
+    let out: Vec<voice.mls_message.Proposal> = []
+    for r in references {
+        for p in proposals {
+            if p.reference == r { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+/// Moves to the next epoch with a commit made by another member.
+pub fn follow(g: Group, message: [u8], proposals: Vec<voice.mls_message.Proposal>) -> Group fails { voice.codec.Refused } {
+    let c = voice.mls_message.read_commit(message, g.group_id, g.epoch)?
+    if c.sender == g.me { fail voice.codec.refused("a commit claims to be from this member") }
+    let .Some(from) = voice.mls_tree.leaf_at(g.tree, c.sender) else { fail voice.codec.refused("a commit is from nobody in the group") }
+    let here = context_of(g)
+    voice.mls_crypto.check(from.signature_key, "FramedContentTBS", voice.mls_message.signed_content(c.content, here), c.signature)?
+    let membership = voice.mls_crypto.mac(g.secrets.membership, voice.mls_message.tagged_content(c.content, here, c.signature, c.tag))
+    if !std.crypto.ct_eq(membership, c.membership_tag) { fail voice.codec.refused("a commit's membership tag is wrong") }
+    check_coverage(c.references, proposals)?
+    let applied = apply(g, in_order(c.references, proposals))?
+    check_present(g, applied.tree)?
+    let moved = match c.path {
+        .Some(path) => follow_path(g, applied, c.sender, path)?,
+        .None => {
+            if applied.removes || proposals.is_empty() { fail voice.codec.refused("a commit lacks its path") }
+            Moved {
+                tree: applied.tree.clone(), held: still_held(g.held, applied.tree),
+                commit_secret: voice.mls_crypto.zeros(),
+            }
+        },
+    }
+    let confirmed = confirmed_hash(g.interim, c.content, c.signature)
+    let ahead = context(g.group_id, g.epoch + 1, voice.mls_tree.tree_hash(moved.tree), confirmed, g.extensions)
+    let entered = enter(joiner_secret(g.secrets.init, moved.commit_secret, ahead)?, voice.mls_crypto.zeros(), ahead)?
+    if !std.crypto.ct_eq(voice.mls_crypto.mac(entered.secrets.confirm, confirmed), c.tag) {
+        fail voice.codec.refused("a commit's confirmation tag is wrong")
+    }
+    Group {
+        epoch: g.epoch + 1, tree: moved.tree, interim: interim_hash(confirmed, c.tag), confirmed,
+        secrets: entered.secrets, held: moved.held, ..g.clone()
+    }
+}
+
+// Being welcomed.
+
+/// What a welcome says to one new member. `psks` names the pre-shared keys it needs.
+struct Invitation { joiner: Vec<u8>, path_secret: Option<Vec<u8>>, psks: Vec<u8>, sealed: Vec<u8> }
+
+/// Finds and opens the part of a welcome meant for this member.
+fn open_invitation(j: Joiner, bytes: [u8]) -> Invitation fails { voice.codec.Refused } {
+    let r = voice.codec.reading(bytes)
+    if voice.codec.number(mut r, 2)? != CIPHER_SUITE.to_u64() { fail voice.codec.refused("a welcome is for another cipher suite") }
+    let list = voice.codec.reading(voice.codec.vec(mut r)?)
+    let sealed = voice.codec.vec(mut r)?
+    voice.codec.finish(r)?
+    let mine = voice.mls_message.key_package_reference(j.package)
+    while voice.codec.left(list) > 0 {
+        let who = voice.codec.vec(mut list)?
+        let enc = voice.codec.vec(mut list)?
+        let body = voice.codec.vec(mut list)?
+        if who != mine { continue }
+        let secrets = voice.codec.reading(voice.mls_crypto.open(j.init, "Welcome", sealed, enc, body)?)
+        let joiner = voice.codec.vec(mut secrets)?
+        let path_secret: Option<Vec<u8>> = match voice.codec.number(mut secrets, 1)? {
+            0 => .None,
+            1 => .Some(voice.codec.vec(mut secrets)?),
+            _ => fail voice.codec.refused("a welcome is malformed"),
+        }
+        let psks = voice.codec.vec(mut secrets)?
+        voice.codec.finish(secrets)?
+        return Invitation { joiner, path_secret, psks, sealed }
+    }
+    fail voice.codec.refused("a welcome is not for this member")
+}
+
+/// The group a welcome describes, as signed by a member of it.
+struct Info {
+    context: Vec<u8>, group_id: Vec<u8>, epoch: u64, tree_hash: Vec<u8>, confirmed: Vec<u8>, extensions: Vec<u8>,
+    tree: voice.mls_tree.Tree, tag: Vec<u8>, signer: u64,
+}
+
+priv fn read_info(bytes: [u8]) -> Info fails { voice.codec.Refused } {
+    let r = voice.codec.reading(bytes)
+    if voice.codec.number(mut r, 2)? != VERSION.to_u64() || voice.codec.number(mut r, 2)? != CIPHER_SUITE.to_u64() {
+        fail voice.codec.refused("a group is for another MLS version or cipher suite")
+    }
+    let group_id = voice.codec.vec(mut r)?
+    let epoch = voice.codec.number(mut r, 8)?
+    let tree_hash = voice.codec.vec(mut r)?
+    let confirmed = voice.codec.vec(mut r)?
+    let start = r.at
+    let _ = voice.codec.vec(mut r)?
+    let extensions = voice.codec.since(r, start)
+    let context = voice.codec.since(r, 0)
+    let list = voice.codec.reading(voice.codec.vec(mut r)?)
+    let encoded: Option<Vec<u8>> = .None
+    while voice.codec.left(list) > 0 {
+        let kind = voice.codec.number(mut list, 2)?
+        let data = voice.codec.vec(mut list)?
+        if kind == RATCHET_TREE { encoded = .Some(data) }
+    }
+    let tag = voice.codec.vec(mut r)?
+    let signer = voice.codec.number(mut r, 4)?
+    let signed = voice.codec.since(r, 0)
+    let signature = voice.codec.vec(mut r)?
+    voice.codec.finish(r)?
+    let .Some(found) = encoded else { fail voice.codec.refused("a welcome lacks the tree") }
+    let tree = voice.mls_tree.decode(found)?
+    let .Some(by) = voice.mls_tree.leaf_at(tree, signer) else { fail voice.codec.refused("a welcome is signed by nobody in the group") }
+    voice.mls_crypto.check(by.signature_key, "GroupInfoTBS", signed, signature)?
+    Info { context, group_id, epoch, tree_hash, confirmed, extensions, tree, tag, signer }
+}
+
+/// Joins the group a welcome is for. Whoever calls this must check who is in it.
+pub fn join(j: Joiner, bytes: [u8], group_id: [u8], gateway: voice.mls_message.ExternalSender) -> Group
+    fails { voice.codec.Refused } {
+    let invitation = open_invitation(j, bytes)?
+    if !invitation.psks.is_empty() { fail voice.codec.refused("a welcome asks for a pre-shared key") }
+    let g = accept(j, invitation, voice.mls_crypto.zeros())?
+    if !std.bytes.eq(g.group_id, group_id) { fail voice.codec.refused("a welcome is for another group") }
+    if g.extensions != extensions_for(gateway) { fail voice.codec.refused("a group does not name the voice gateway alone") }
+    g
+}
+
+/// The group an invitation leads to, whichever it is, with everything that MLS itself asks for checked.
+/// `psk` is zeros outside the published test values, as in `enter`.
+fn accept(j: Joiner, invitation: Invitation, psk: [u8]) -> Group fails { voice.codec.Refused } {
+    let member = voice.mls_crypto.extract(invitation.joiner, psk)
+    let welcome_secret = voice.mls_crypto.derive(member, "welcome")?
+    let plain = std.bytes.Bytes.new()
+    let opened = try std.crypto.aes_gcm_open(
+        voice.mls_crypto.expand(welcome_secret, "key", [], voice.mls_crypto.KEY_LEN)?,
+        voice.mls_crypto.expand(welcome_secret, "nonce", [], voice.mls_crypto.NONCE_LEN)?, [], invitation.sealed, mut plain,
+    )
+    if opened.is_err() { fail voice.codec.refused("the group information cannot be opened") }
+    let info = read_info(plain)?
+    if voice.mls_tree.tree_hash(info.tree) != info.tree_hash { fail voice.codec.refused("a welcome's tree does not match its hash") }
+    voice.mls_tree.check(info.tree, info.group_id)?
+    check_unique(info.tree)?
+    let me = own_leaf(j, info.tree)?
+    let held: Vec<Held> = [Held { node: 2 * me, pair: j.leaf_key.clone() }]
+    if invitation.path_secret is .Some(secret) {
+        let steps = voice.mls_tree.path(info.tree, info.signer)
+        let .Some(at) = meeting(steps, me) else { fail voice.codec.refused("a welcome's path does not reach this member") }
+        for h in climb(steps, at, secret, info.tree)?.held { held.push(h.clone()) }
+    }
+    let entered = enter(invitation.joiner, psk, info.context)?
+    if !std.crypto.ct_eq(voice.mls_crypto.mac(entered.secrets.confirm, info.confirmed), info.tag) {
+        fail voice.codec.refused("a welcome's confirmation tag is wrong")
+    }
+    Group {
+        group_id: info.group_id, epoch: info.epoch, tree: info.tree, extensions: info.extensions,
+        interim: interim_hash(info.confirmed, info.tag), confirmed: info.confirmed, secrets: entered.secrets, me, held,
+        signer: j.signer.clone(),
+    }
+}
+
+/// Where this member's own leaf is in a tree.
+priv fn own_leaf(j: Joiner, tree: voice.mls_tree.Tree) -> u64 fails { voice.codec.Refused } {
+    for (index, leaf) in voice.mls_tree.members(tree) {
+        if leaf.raw == j.package.leaf.raw { return index }
+    }
+    fail voice.codec.refused("a welcome's tree lacks this member")
+}

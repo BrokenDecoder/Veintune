@@ -1,0 +1,63 @@
+/// Opens frames, which the client itself never needs to do.
+namespace voice.frame_tests
+
+struct Opened { opus: Vec<u8>, nonce: u64 }
+
+/// Undoes a sealed frame with the key of its generation, checking the shortened tag.
+pub fn open(base: [u8], frame: [u8]) -> Option<Opened> fails { voice.codec.Refused, std.crypto.AeadError } {
+    let end = frame.len
+    if end < 12 || frame[end - 1] != 0xFA || frame[end - 2] != 0xFA { return .None }
+    let extra = frame[end - 3].to_u64()
+    let body = end - extra
+    let at = body + 8
+    let nonce: u64 = 0
+    let shift: u64 = 0
+    while frame[at] >= 0x80 {
+        nonce = nonce | ((frame[at].to_u64() & 0x7F) << shift)
+        shift += 7
+        at += 1
+    }
+    nonce = nonce | (frame[at].to_u64() << shift)
+    if at != end - 4 { return .None }
+    let secret = base.to_vec()
+    for g in 0..nonce >> 24 { secret = voice.mls_crypto.derive_for(secret, "secret", g, 32)? }
+    let key = voice.mls_crypto.derive_for(secret, "key", nonce >> 24, 16)?
+    let full = std.bytes.Bytes.new()
+    full.push_u64_le(0)
+    full.push_u32_le(nonce.to_u32())
+    // Counter mode is its own inverse: sealing the ciphertext gives the text, and sealing that gives the tag.
+    let once = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, full, [], frame[0..body], mut once)?
+    let opus = once.view_of()[0..body].to_vec()
+    let twice = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, full, [], opus, mut twice)?
+    if !std.bytes.eq(twice.view_of()[0..body + 8], frame[0..body + 8]) { return .None }
+    .Some(Opened { opus, nonce })
+}
+
+test "frames_open_with_the_senders_key" {
+    let base = voice.mls_crypto.hash([1]).slice(0, 16)
+    let s = voice.frame.start(base)?
+    for i in 0..300 {
+        let opus: Vec<u8> = [0xFC, (i & 0xFF).to_u8(), 7]
+        let sealed = voice.frame.seal(mut s, opus)?
+        let .Some(got) = open(base, sealed)? else { fail voice.codec.refused("a frame does not open") }
+        assert got.opus == opus
+        assert got.nonce == i
+        // Three bytes of audio, an 8-byte tag, a one- or two-byte nonce, the size and the marker.
+        assert sealed.len() == 3 + 8 + (if i < 128 { 1u64 } else { 2u64 }) + 3
+        sealed[0] = sealed[0] ^ 1
+        assert open(base, sealed)?.is_none()
+    }
+}
+
+test "the_key_turns_after_a_whole_generation" {
+    let base = voice.mls_crypto.hash([2]).slice(0, 16)
+    let s = voice.frame.start(base)?
+    s.count = 0xFFFFFF
+    let last = voice.frame.seal(mut s, [1])?
+    let first = voice.frame.seal(mut s, [1])?
+    assert s.generation == 1
+    assert (open(base, last)?).is_some()
+    assert (open(base, first)?).is_some()
+}

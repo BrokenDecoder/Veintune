@@ -1,0 +1,81 @@
+/// Playlist and archive file contents.
+namespace spotdl.files
+
+/// A playlist file: where it goes and what it holds.
+pub struct Playlist { pub path: str, pub content: str }
+
+/// The `#EXTM3U` text that lists `songs` as `plan` names them.
+pub fn m3u_content(songs: Vec<spotdl.Song>, plan: spotdl.file_name.Plan) -> str fails { spotdl.names.BadTemplate } {
+    let out = "#EXTM3U\n"
+    let info = spotdl.file_name.Plan { template: "#EXTINF:{duration},{album-artist} - {title}", ext: "" }
+    for song in songs {
+        out.push(spotdl.file_name.create(song, info)?)
+        out.push("\n")
+        out.push(spotdl.file_name.create(song, plan)?)
+        out.push("\n")
+    }
+    out
+}
+
+/// Completes a playlist file name: a directory gets the list name, and the extension is added.
+priv fn complete_name(name: str) -> str {
+    let base = if name.is_empty() { "{list[0]}.m3u8" } else { name.clone() }
+    if base.ends_with("/") || base.ends_with("\\") {
+        let end = base.len()
+        while end > 0 && (base.byte(end - 1) == '/' || base.byte(end - 1) == '\\') { end -= 1 }
+        let list = if base.contains("{list}") { "{list}" } else { "{list[0]}" }
+        return "${base[0..end]}/$list.m3u8"
+    }
+    if base.ends_with(".m3u") || base.ends_with(".m3u8") { return base.clone() }
+    "$base.m3u8"
+}
+
+/// Names of the lists that `songs` came from, in first-seen order.
+priv fn list_names(songs: Vec<spotdl.Song>) -> Vec<str> {
+    let out: Vec<str> = []
+    for song in songs {
+        if song.list_name is .Some(name) {
+            if !out.contains(name) { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
+/// Plans the playlist files for `songs`. `name` may use `{list}` for one file per list or
+/// `{list[0]}` for the first list's name. Answers nothing when a list is wanted but none is known.
+pub fn playlists(songs: Vec<spotdl.Song>, name: str, plan: spotdl.file_name.Plan) -> Vec<Playlist> fails { spotdl.names.BadTemplate } {
+    let full = complete_name(name)
+    let lists = list_names(songs)
+    let out: Vec<Playlist> = []
+    if full.contains("{list}") {
+        for list in lists {
+            let members: Vec<spotdl.Song> = [s.clone() for s in songs if (s.list_name.clone() ?? "") == list && s.list_name.is_some()]
+            let path = full.replace("{list}", spotdl.names.sanitize(list))
+            out.push(Playlist { path, content: m3u_content(members, plan)? })
+        }
+        return out
+    }
+    let path = full.clone()
+    for i in 0..lists.len() { path = path.replace("{list[$i]}", spotdl.names.sanitize(lists[i])) }
+    if path.contains("{list[") { return out }
+    out.push(Playlist { path, content: m3u_content(songs, plan)? })
+    out
+}
+
+/// Song urls recorded in an archive file.
+pub fn parse_archive(text: str) -> Vec<str> {
+    [line.trim() for line in text.lines() if !line.trim().is_empty()]
+}
+
+/// Archive text for `urls`: sorted, without repeats, one per line.
+pub fn format_archive(urls: Vec<str>) -> str {
+    let ordered = urls.clone()
+    ordered.sort()
+    let out = ""
+    for i in 0..ordered.len() {
+        if i > 0 && ordered[i] == ordered[i - 1] { continue }
+        out.push(ordered[i])
+        out.push("\n")
+    }
+    out
+}

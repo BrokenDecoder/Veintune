@@ -1,0 +1,46 @@
+/// Playing on a stand-in for Windows' sound that breaks in the middle of a song.
+namespace bloodlink.player_tests
+
+/// Three seconds.
+const FRAMES: u64 = 144_000
+
+/// How many frames were heard twice; fails when any was skipped, or the song is not whole.
+priv fn repeated(heard: Vec<f32>) -> u64 {
+    let next: u64 = 0
+    let again: u64 = 0
+    for x in heard {
+        let i = (x * speaker.fake.SCALE).to_f64().to_u64()
+        assert i <= next
+        if i < next { again += 1 }
+        next = i + 1
+    }
+    assert next == FRAMES
+    again
+}
+
+priv fn play() -> bloodlink.player.Ended
+    needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { voice.codec.Refused, speaker.Trouble } {
+    bloodlink.player.play(.File { path: "song" }, 3000, 100)?
+}
+
+test "a_song_plays_whole" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test, speaker.fake.Windows(.None, FRAMES) } {
+        assert play()? is .Finished { played_ms: 3000 }
+        assert repeated(speaker.fake.Control.heard()) == 0 && speaker.fake.Control.opened() == 1
+    }
+}
+
+test "a_lost_device_is_opened_again_without_skipping" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test, speaker.fake.Windows(.Gone { after: 48_000, refuses: 5 }, FRAMES) } {
+        assert play()? is .Finished { .. }
+        // At most a few milliseconds are heard twice.
+        assert repeated(speaker.fake.Control.heard()) < 1000 && speaker.fake.Control.opened() == 2
+    }
+}
+
+test "a_stuck_device_is_opened_again_without_skipping" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test, speaker.fake.Windows(.Stuck { after: 48_000 }, FRAMES) } {
+        assert play()? is .Finished { .. }
+        assert repeated(speaker.fake.Control.heard()) < 1000 && speaker.fake.Control.opened() == 2
+    }
+}

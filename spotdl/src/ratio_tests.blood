@@ -1,0 +1,17 @@
+namespace spotdl.ratio
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.0001 }
+
+test "ratio is the normalized indel similarity" {
+    // Values follow from 2 * LCS / (len(a) + len(b)).
+    assert of("abc", "abc") == 100.0
+    assert of("", "") == 100.0
+    assert of("abc", "") == 0.0
+    assert near(of("luco", "luca"), 75.0)
+    assert near(of("this is a test", "this is a test!"), 96.551724)
+}
+
+test "word ratio compares whole words" {
+    assert of_words(["a", "b"], ["b", "a"]) == 50.0
+    assert of_words([], []) == 100.0
+}

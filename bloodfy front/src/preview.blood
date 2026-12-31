@@ -1,0 +1,87 @@
+/// Opens the window on one page with some songs played, to look at its design:
+/// `blood run bloodfy.preview.main -- stats`. A second word, `playing`, starts the song, without sound; `glass` shows that theme. A third names the palette, a fourth is searched for; with `files` it is the music folder to show.
+namespace bloodfy.preview
+
+priv fn page(name: str) -> bloodfy.model.Page {
+    match name {
+        "search" => .Search
+        "library" | "files" => .Library
+        "queue" => .Queue
+        "stats" => .Stats
+        "settings" => .Settings
+        "genre" => .Genre(3)
+        _ => .Home
+    }
+}
+
+const STEP_MS: u64 = 250
+
+/// Stands in for the player: the song that plays moves on in silence.
+priv fn pretend(orders: std.sync.Channel<bloodlink.engine.Order>, news: std.sync.Channel<bloodlink.engine.News>, serial: u64, from_ms: u64, length_ms: u64) {
+    let place_ms = from_ms
+    loop {
+        match orders.recv_timeout(STEP_MS * 1_000_000) {
+            .Ok(.Quit) | .Err(.Closed) => return
+            .Ok(_) => {}
+            .Err(.Timeout) => {
+                place_ms += STEP_MS
+                let _ = news.send(.State { serial, mood: .Playing, place_ms, length_ms, arrived_ms: length_ms * 3 / 5 })
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, bloodfy.frame.Window, bloodfy.covers.Pictures
+        http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default())
+    } {
+        let args = std.os.args()
+        let s = bloodfy.model.fresh()
+        for i in [2u64, 7, 4, 0] { bloodfy.model.apply(mut s, .Play(i)) }
+        for i in [5u64, 9, 3] { bloodfy.model.apply(mut s, .Enqueue(i)) }
+        for i in [0u64, 7] { bloodfy.model.apply(mut s, .Like(i)) }
+        bloodfy.model.apply(mut s, .Toggle)
+        bloodfy.model.apply(mut s, .Seek(83_000))
+        s.notice = .None
+        // Nothing is looked up or heard here.
+        s.orders.clear()
+        s.song_ask = .None
+        s.waiting = false
+        s.seeking = false
+        s.loaded = true
+        if args.len() > 1 && args[1] == "playing" { s.playing = true }
+        if args.len() > 1 && args[1] == "glass" { s.theme = .Glass }
+        for h in bloodfy.look.HUES { if args.len() > 2 && args[2] == bloodfy.look.hue_name(h) { s.hue = h } }
+        if args.len() > 0 { bloodfy.model.apply(mut s, .Go(page(args[0]))) }
+        if args.len() > 3 && args[0] == "files" {
+            bloodfy.model.apply(mut s, .Shelf(bloodfy.shelf.answer(args[3])))
+            bloodfy.model.apply(mut s, .Shelves(1))
+        } else if args.len() > 3 { bloodfy.model.apply(mut s, .Query(args[3].clone())) }
+        let orders = std.sync.Channel.unbounded<bloodlink.engine.Order>()
+        let news = std.sync.Channel.unbounded<bloodlink.engine.News>()
+        let (serial, from_ms, length_ms) = (s.serial, s.at_ms, bloodfy.model.length_ms(s))
+        let asks = std.sync.Channel.unbounded<bloodfy.covers.Ask>()
+        let covers = std.sync.Channel.unbounded<bloodfy.covers.Cover>()
+        // Nobody answers these: no other folder can be chosen here.
+        let wishes = std.sync.Channel.unbounded<bloodfy.shelf.Ask>()
+        let shelf = std.sync.Channel.unbounded<bloodfy.shelf.Told>()
+        let code: u8 = 0
+        scope {
+            let player = fork { pretend(orders, news, serial, from_ms, length_ms) }
+            let fetcher = fork { bloodfy.covers.run(asks, covers) }
+            code = bloodfy.frame.run(move s, orders, news, asks, covers, wishes, shelf)
+            bloodfy.covers.stop(asks)
+            let _ = orders.send(.Quit)
+            std.tasks.Task.join_ok(move player)
+            std.tasks.Task.join_ok(move fetcher)
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move covers)
+        std.sync.Channel.release(move wishes)
+        std.sync.Channel.release(move shelf)
+        code
+    }
+}

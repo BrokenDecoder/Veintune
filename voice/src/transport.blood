@@ -1,0 +1,144 @@
+/// What travels over UDP: RTP packets sealed for Discord's server, and address discovery.
+namespace voice.transport
+
+/// The first two bytes of a packet: RTP version 2, then payload type 120.
+const RTP_HEAD: [u8; 2] = [0x80, 0x78]
+const HEADER_LEN: u64 = 12
+const DISCOVERY_LEN: u64 = 74
+const ADDRESS_LEN: u64 = 64
+
+/// A way of sealing packets. The voice gateway offers some and the client picks one.
+@derive(Copy)
+pub enum Mode { Aes256Gcm, XChaCha20Poly1305 }
+
+pub fn mode_name(m: Mode) -> str {
+    match m {
+        .Aes256Gcm => "aead_aes256_gcm_rtpsize",
+        .XChaCha20Poly1305 => "aead_xchacha20_poly1305_rtpsize",
+    }
+}
+
+/// The best offered mode this client knows; AES first, as Discord asks.
+pub fn choose(offered: Vec<str>) -> Option<Mode> {
+    let known: Vec<Mode> = [.Aes256Gcm, .XChaCha20Poly1305]
+    for m in known {
+        if offered.contains(mode_name(m)) { return .Some(m) }
+    }
+    .None
+}
+
+/// Where the outgoing stream stands.
+pub struct Stream { mode: Mode, key: [u8; 32], ssrc: u64, sequence: u64, timestamp: u64, count: u64 }
+
+pub fn stream(mode: Mode, key: [u8], ssrc: u64) -> Stream fails { voice.codec.Refused } {
+    if key.len != 32 { fail voice.codec.refused("the transport key is not 32 bytes") }
+    let fixed: [u8; 32] = [0; 32]
+    for i in 0..32 { fixed[i] = key[i] }
+    Stream { mode, key: fixed, ssrc, sequence: 0, timestamp: 0, count: 0 }
+}
+
+/// The key XChaCha20 derives from the first 16 bytes of its nonce.
+fn hchacha20(key: [u8; 32], nonce: [u8]) -> [u8; 32] requires nonce.len >= 16 {
+    let tail: [u8; 12] = [0; 12]
+    for i in 0..12 { tail[i] = nonce[i + 4] }
+    let counter = word(nonce, 0)
+    let block: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(key, counter, tail, mut block)
+    // A ChaCha20 block is the wanted state plus its input; take the input off again.
+    let constants: [u32; 4] = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4 {
+        put_word(mut out, 4 * i, minus(word(block, 4 * i), constants[i]))
+        put_word(mut out, 16 + 4 * i, minus(word(block, 48 + 4 * i), word(nonce, 4 * i)))
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn minus(a: u32, b: u32) -> u32 { a - b }
+
+priv fn word(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn put_word(mut out: [u8; 32], at: u64, w: u32) {
+    for i in 0..4 { out[at + i] = ((w >> (8 * i).to_u32()) & 0xFF).to_u8() }
+}
+
+/// ChaCha20-Poly1305 with a 24-byte nonce.
+fn xchacha20_poly1305(key: [u8; 32], nonce: [u8], aad: [u8], plain: [u8], mut out: std.bytes.Bytes)
+    fails { std.crypto.AeadSealError } requires nonce.len == 24 {
+    let short: [u8; 12] = [0; 12]
+    for i in 0..8 { short[4 + i] = nonce[16 + i] }
+    std.crypto.chacha20_poly1305_seal(hchacha20(key, nonce), short, aad, plain, mut out)?
+}
+
+/// Builds and seals the packet for a frame that lasts `samples`, and moves the stream on.
+pub fn packet(mut s: Stream, frame: [u8], samples: u64) -> Vec<u8> fails { voice.codec.Refused } {
+    // Past this count a nonce would repeat, which would give the key away.
+    if s.count > 0xFFFFFFFF { fail voice.codec.refused("the transport key is used up") }
+    let header = std.bytes.Bytes.new()
+    header.push_bytes(RTP_HEAD)
+    header.push_u16_be(s.sequence.to_u16())
+    header.push_u32_be(s.timestamp.to_u32())
+    header.push_u32_be(s.ssrc.to_u32())
+    let counter = std.bytes.Bytes.new()
+    counter.push_u32_be(s.count.to_u32())
+    let nonce = std.bytes.Bytes.new()
+    nonce.push_bytes(counter)
+    let sealed = std.bytes.Bytes.new()
+    let ok = match s.mode {
+        .Aes256Gcm => {
+            nonce.push_u64_be(0)
+            let r = try std.crypto.aes_gcm_seal(s.key, nonce, header, frame, mut sealed)
+            r.is_ok()
+        },
+        .XChaCha20Poly1305 => {
+            nonce.push_bytes([0; 20])
+            let r = try xchacha20_poly1305(s.key, nonce, header, frame, mut sealed)
+            r.is_ok()
+        },
+    }
+    if !ok { fail voice.codec.refused("a packet cannot be sealed") }
+    s.count += 1
+    s.sequence = (s.sequence + 1) & 0xFFFF
+    s.timestamp = (s.timestamp + samples) & 0xFFFFFFFF
+    header.push_bytes(sealed)
+    header.push_bytes(counter)
+    voice.codec.done(move header)
+}
+
+/// Asks the voice server how this machine looks from outside.
+pub fn discovery_request(ssrc: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(1)
+    out.push_u16_be(70)
+    out.push_u32_be(ssrc.to_u32())
+    out.push_bytes([0; 66])
+    voice.codec.done(move out)
+}
+
+/// An address and port as seen by the voice server.
+pub struct Outside { address: str, port: u64 }
+
+/// Reads the answer to a discovery request; nothing when the packet is something else.
+pub fn read_discovery(bytes: [u8], ssrc: u64) -> Option<Outside> {
+    if bytes.len != DISCOVERY_LEN { return .None }
+    let r = voice.codec.reading(bytes)
+    let read = try {
+        let kind = voice.codec.number(mut r, 2)?
+        let _ = voice.codec.number(mut r, 2)?
+        let who = voice.codec.number(mut r, 4)?
+        let address = voice.codec.take(mut r, ADDRESS_LEN)?
+        (kind, who, address, voice.codec.number(mut r, 2)?)
+    }
+    let .Ok((kind, who, address, port)) = read else { return .None }
+    if kind != 2 || who != ssrc { return .None }
+    let len: u64 = 0
+    while len < address.len() && address[len] != 0 { len += 1 }
+    let text = try std.text.from_utf8(address.slice(0, len))
+    match move text {
+        .Ok(t) => .Some(Outside { address: t, port }),
+        .Err(_) => .None,
+    }
+}

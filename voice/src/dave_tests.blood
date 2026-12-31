@@ -1,0 +1,163 @@
+/// Two or three clients in a call, with the test as the voice gateway.
+namespace voice.dave_tests
+
+const CHANNEL: u64 = 900
+
+struct Gateway { key: voice.p256.KeyPair, sender: Vec<u8> }
+
+priv fn gateway() -> Gateway fails { voice.codec.Refused } {
+    let key = voice.mls_crypto.key_pair(voice.mls_crypto.hash([200]))?
+    let out = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut out, key.public)
+    out.push_u16_be(1)
+    voice.codec.push_vec(mut out, [1])
+    Gateway { key, sender: voice.codec.done(move out) }
+}
+
+/// Connects a client and answers with it and the key package it sends.
+priv fn connect(gw: Gateway, user: u64) -> (voice.dave.Session, voice.mls_message.KeyPackage)
+    needs { std.sys.Random } fails { voice.codec.Refused } {
+    let s = voice.dave.create(user, CHANNEL)?
+    voice.dave.external_sender(mut s, gw.sender)?
+    let answers = voice.dave.start(mut s, 1)?
+    (s, package_of(answers)?)
+}
+
+priv fn package_of(answers: Vec<voice.dave.Answer>) -> voice.mls_message.KeyPackage fails { voice.codec.Refused } {
+    for a in answers {
+        if a is .KeyPackage { bytes } {
+            let r = voice.codec.reading(bytes)
+            let p = voice.mls_message.read_key_package(mut r)?
+            voice.codec.finish(r)?
+            return p
+        }
+    }
+    fail voice.codec.refused("no key package was sent")
+}
+
+priv fn append(gw: Gateway, epoch: u64, changes: Vec<voice.mls_message.Change>) -> Vec<u8> {
+    let list = std.bytes.Bytes.new()
+    for c in changes { list.push_bytes(voice.mls_message.make_proposal(gw.key, [0, 0, 0, 0, 0, 0, 3, 0x84], epoch, c)) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    voice.codec.push_vec(mut out, list)
+    voice.codec.done(move out)
+}
+
+struct Pick { commit: Vec<u8>, welcome: Vec<u8> }
+
+/// Splits what a client sends for opcode 28 and puts a transition number on both parts.
+priv fn pick(answers: Vec<voice.dave.Answer>, transition: u8) -> Pick fails { voice.codec.Refused } {
+    let .CommitWelcome { bytes } = answers[0] else { fail voice.codec.refused("no commit was sent") }
+    let r = voice.codec.reading(bytes)
+    // Version, format, group, epoch, sender, data and kind; then the commit and three tags.
+    let _ = voice.codec.take(mut r, 4 + 9 + 8 + 5 + 1 + 1)?
+    let _ = voice.codec.vec(mut r)?
+    if voice.codec.number(mut r, 1)? == 1 {
+        let _ = voice.mls_tree.read_leaf(mut r)?
+        let _ = voice.codec.vec(mut r)?
+    }
+    for _ in 0..3 { let _ = voice.codec.vec(mut r)? }
+    let commit: Vec<u8> = [0, transition]
+    for b in voice.codec.since(r, 0) { commit.push(b) }
+    let welcome: Vec<u8> = [0, transition]
+    let rest = voice.codec.left(r)
+    for b in voice.codec.take(mut r, rest)? { welcome.push(b) }
+    Pick { commit, welcome }
+}
+
+/// Whether `to` can work out the key `from` sends with, and open a frame.
+priv fn hears(to: voice.dave.Session, mut from: voice.dave.Session, audio: [u8]) -> bool
+    fails { voice.codec.Refused, std.crypto.AeadError } {
+    let .Some(sealed) = voice.dave.seal(mut from, audio)? else { return false }
+    let .Some(g) = to.group else { return false }
+    let who = std.bytes.Bytes.new()
+    who.push_u64_le(from.user)
+    let base = voice.mls_group.export(g, "Discord Secure Frames v0", who, 16)?
+    let .Some(got) = voice.frame_tests.open(base, sealed)? else { return false }
+    std.bytes.eq(got.opus, audio)
+}
+
+test "a_call_forms_grows_and_shrinks" {
+    provide { std.sys.Host } {
+        let gw = gateway()?
+        let (a, _) = connect(gw, 1)?
+        let (b, b_package) = connect(gw, 2)?
+        voice.dave.connected(mut a, [2])
+        voice.dave.connected(mut b, [1])
+        // The gateway offers each the other; it picks what the first one commits.
+        let chosen = pick(voice.dave.proposals(mut a, append(gw, 0, [.Add { package: b_package.clone() }]))?, 0)?
+        assert voice.dave.commit(mut a, chosen.commit)?.is_empty()
+        assert voice.dave.welcome(mut b, chosen.welcome)?.is_empty()
+        assert hears(b, mut a, [1, 2, 3])?
+        assert hears(a, mut b, [4, 5, 6])?
+
+        let (c, c_package) = connect(gw, 3)?
+        voice.dave.connected(mut a, [3])
+        voice.dave.connected(mut b, [3])
+        voice.dave.connected(mut c, [1, 2])
+        let change = append(gw, 1, [.Add { package: c_package }])
+        let _ = voice.dave.proposals(mut a, change)?
+        let second = pick(voice.dave.proposals(mut b, change)?, 5)?
+        assert voice.dave.commit(mut a, second.commit)?[0] is .Ready { transition: 5 }
+        assert voice.dave.commit(mut b, second.commit)?[0] is .Ready { transition: 5 }
+        assert voice.dave.welcome(mut c, second.welcome)?[0] is .Ready { transition: 5 }
+        // Until the change is executed the old key is still in use, which the newcomer cannot open.
+        assert !hears(c, mut a, [1])?
+        voice.dave.execute(mut a, 5)?
+        voice.dave.execute(mut b, 5)?
+        voice.dave.execute(mut c, 5)?
+        assert hears(c, mut a, [1])?
+        assert hears(a, mut c, [2])?
+
+        // The second leaves; what the first sends next is closed to them.
+        let .Some(theirs) = b.group else { fail voice.codec.refused("no group") }
+        let index = theirs.me
+        let leave = append(gw, 2, [.Remove { index }])
+        voice.dave.disconnected(mut a, 2)
+        let third = pick(voice.dave.proposals(mut a, leave)?, 6)?
+        let _ = voice.dave.proposals(mut c, leave)?
+        let _ = voice.dave.commit(mut a, third.commit)?
+        let _ = voice.dave.commit(mut c, third.commit)?
+        voice.dave.execute(mut a, 6)?
+        assert hears(c, mut a, [3])?
+    }
+}
+
+test "strangers_are_not_let_in" {
+    provide { std.sys.Host } {
+        let gw = gateway()?
+        let (a, _) = connect(gw, 1)?
+        let (_, stranger) = connect(gw, 66)?
+        assert (try voice.dave.proposals(mut a, append(gw, 0, [.Add { package: stranger }]))).is_err()
+        assert a.proposals.is_empty()
+    }
+}
+
+test "a_bad_welcome_starts_over" {
+    provide { std.sys.Host } {
+        let gw = gateway()?
+        let (a, _) = connect(gw, 1)?
+        let answers = voice.dave.welcome(mut a, [0, 9, 1, 2, 3])?
+        assert answers[0] is .Invalid { transition: 9 }
+        let _ = package_of(answers)?
+    }
+}
+
+test "nothing_is_sent_in_the_clear_while_the_key_is_unknown" {
+    provide { std.sys.Host } {
+        let gw = gateway()?
+        let s = voice.dave.create(1, CHANNEL)?
+        assert (voice.dave.seal(mut s, [1, 2])? ?? []) == [1, 2]
+        let _ = voice.dave.start(mut s, 1)?
+        assert voice.dave.seal(mut s, [1, 2])?.is_none()
+        voice.dave.external_sender(mut s, gw.sender)?
+        assert (voice.dave.seal(mut s, [1, 2])? ?? []).len() == 2 + 8 + 1 + 3
+        // A downgrade that the gateway executes is the only way back to plain frames.
+        assert voice.dave.prepare_transition(mut s, 0, 3)?[0] is .Ready { transition: 3 }
+        assert (voice.dave.seal(mut s, [1, 2])? ?? []).len() > 2
+        voice.dave.execute(mut s, 3)?
+        assert (voice.dave.seal(mut s, [1, 2])? ?? []).len() == 2
+        assert (try voice.dave.start(mut s, 2)).is_err()
+    }
+}

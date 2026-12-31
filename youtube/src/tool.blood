@@ -1,0 +1,141 @@
+/// The parts of yt-dlp's command line that this project uses, answered by the code here:
+///
+/// `--dump-single-json ... -- TARGET` lists a search, a video or a playlist as JSON, and
+/// `--output - ... -- ADDRESS` writes a video's Opus sound to standard output. Other options are
+/// ignored, so that yt-dlp itself can take this tool's place.
+namespace youtube.tool
+
+/// Small pieces, so that playing starts soon.
+const PIECE: u64 = 262_144
+/// How often YouTube may refuse a piece. The second time is with a new address, as addresses run out.
+const REFUSALS: u64 = 2
+/// How often to wait for a connection that broke: 0.5 s at first, then twice as long each time.
+const WAITS: u64 = 6
+const FIRST_WAIT_MS: i64 = 500
+const KIB: u64 = 1024
+
+priv fn entry(v: youtube.page.Video) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", .Str { value: v.id.clone() })
+    o.push("title", .Str { value: v.title.clone() })
+    o.push("channel", .Str { value: v.author.clone() })
+    o.push("duration", std.json.Value.from_u64(v.length_s))
+    o.push("view_count", std.json.Value.from_u64(v.views))
+    o.push("live_status", .Str { value: if v.is_live { "is_live" } else { "not_live" } })
+    o.finish()
+}
+
+fn page(title: str, videos: Vec<youtube.page.Video>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("title", .Str { value: title.clone() })
+    o.push("entries", .List { items: [entry(v) for v in videos].items })
+    o.finish()
+}
+
+/// Lists what `target` leads to, in yt-dlp's shape.
+pub fn list(target: str) -> std.json.Value needs { http.Client } fails { youtube.page.Trouble } {
+    let to = youtube.address.read(target)
+    if to is .Unknown { fail youtube.page.trouble("this address leads to no video or playlist") }
+    let s = youtube.innertube.open()?
+    match to {
+        .Search { words, count } => {
+            let found = youtube.innertube.search(s, words)?
+            page(words, found.slice(0, std.num.min(count, found.len())))
+        },
+        .Video { id } => entry(youtube.page.video(youtube.innertube.player(s, id)?, id)?),
+        .Playlist { id } => {
+            let l = youtube.innertube.playlist(s, id)?
+            page(l.title, l.videos)
+        },
+        .Mix { id, video } => {
+            let l = youtube.innertube.mix(s, id, video)?
+            page(l.title, l.videos)
+        },
+        .Unknown => .Null,
+    }
+}
+
+priv fn locate(id: str) -> youtube.page.Sound needs { http.Client } fails { youtube.page.Trouble } {
+    youtube.page.sound(youtube.innertube.player(youtube.innertube.open()?, id)?)?
+}
+
+/// As seen in December 2026, YouTube sends only the first MiB, about a minute, to programs that do not
+/// prove to be its own app. This tool does not try to get around that; it says what happened.
+priv fn stopped(e: youtube.page.Trouble, at: u64, total: u64) -> youtube.page.Trouble {
+    youtube.page.trouble("YouTube sent only ${at / KIB} of ${total / KIB} KiB of the sound: ${e.why}")
+}
+
+/// Waits after a broken connection; fails with `e` when that was done often enough.
+priv fn wait(mut waits: u64, e: youtube.page.Trouble) needs { std.sys.Clock } fails { youtube.page.Trouble } {
+    if waits == WAITS { fail e.clone() }
+    std.sys.Clock.sleep(std.time.millis(FIRST_WAIT_MS << waits.to_i64()))
+    waits += 1
+}
+
+/// Finds a video's sound, waiting while the connection is broken.
+priv fn locate_patiently(id: str) -> youtube.page.Sound needs { http.Client, std.sys.Clock } fails { youtube.page.Trouble } {
+    let waits: u64 = 0
+    loop {
+        match try locate(id) {
+            .Ok(sound) => return sound.clone(),
+            .Err(e) => {
+                if !e.passing { fail e.clone() }
+                wait(mut waits, e)?
+            },
+        }
+    }
+}
+
+/// Hands a video's sound to `take`, piece by piece.
+pub fn fetch<E>(id: str, take: Vec<u8> -> () fails E) needs { http.Client, std.sys.Clock } fails { youtube.page.Trouble, E } {
+    let sound = locate_patiently(id)?
+    let total = sound.bytes
+    let at: u64 = 0
+    let refusals: u64 = 0
+    let waits: u64 = 0
+    while at < total {
+        let to = std.num.min(total, at + PIECE)
+        match try youtube.innertube.part(sound, at, to) {
+            .Ok(bytes) => {
+                take(bytes)?
+                at = to
+                refusals = 0
+                waits = 0
+            },
+            .Err(e) => {
+                if e.passing {
+                    wait(mut waits, stopped(e, at, total))?
+                    continue
+                }
+                refusals += 1
+                if refusals == REFUSALS { fail stopped(e, at, total) }
+                // A new address serves only if it is for the very same sound.
+                sound = locate_patiently(id)?
+                if sound.bytes != total { fail youtube.page.trouble("the video changed while it was playing") }
+            },
+        }
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ERROR: $why")
+    1
+}
+
+/// Runs the tool with its arguments; answers with the exit code.
+pub fn run(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    if args.is_empty() { return complain("no address is given") }
+    let target = args[args.len() - 1].clone()
+    try {
+        if args.contains("--dump-single-json") {
+            std.sys.Stdio.write_out(list(target)?.encode())?
+            return 0
+        }
+        let .Video { id } = youtube.address.read(target) else { return complain("this address leads to no video") }
+        fetch<std.sys.IoError>(id) { bytes => std.sys.Stdio.write_out(bytes)? }?
+        0
+    } catch {
+        youtube.page.Trouble { why, .. } => complain(why),
+        std.sys.IoError { kind, .. } => complain("cannot write: $kind"),
+    }
+}

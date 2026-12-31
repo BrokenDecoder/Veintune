@@ -1,0 +1,197 @@
+/// The engine as a program uses it, with a stand-in for Windows' sound, and with real threads and time.
+namespace bloodlink.engine_tests
+
+/// Half a second.
+const FRAMES: u64 = 24_000
+const PATIENCE_NS: u64 = 10_000_000_000
+
+priv fn a_file() -> bloodlink.engine.Song {
+    bloodlink.engine.Song { place: .File, id: "song.wav", title: "Song", artist: "", length_ms: 0 }
+}
+
+priv fn a_stream() -> bloodlink.engine.Song {
+    bloodlink.engine.Song { place: .Audius, id: "https://api.audius.co/v1/tracks/a/stream", title: "A", artist: "B", length_ms: 500 }
+}
+
+/// Waits for the first news that `is_it`, passing over others.
+priv fn wait(news: std.sync.Channel<bloodlink.engine.News>, is_it: bloodlink.engine.News -> bool) -> Option<bloodlink.engine.News> {
+    loop {
+        match news.recv_timeout(PATIENCE_NS) {
+            .Ok(n) => if is_it(n) { return .Some(n) },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// Runs the engine while `body` gives orders.
+priv fn with_engine(body: (std.sync.Channel<bloodlink.engine.Order>, std.sync.Channel<bloodlink.engine.News>) -> bool, frames: u64) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let good = false
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), speaker.fake.Windows(.None, frames) } {
+        http.ClientStubCtrl.on_get("/v1/tracks/search", 200, "{\"data\": [{\"id\": \"a\", \"title\": \"Blue Rain\", \"duration\": 180, \"is_streamable\": true, \"user\": {\"name\": \"Some Band\"}}]}")
+        http.ClientStubCtrl.on_get("/v1/tracks/long/stream", 200, "not really music, but much of it. ".repeat(9_000))
+        http.ClientStubCtrl.on_get("/metadata/album/files", 200, "{\"result\": [{\"name\": \"2.mp3\", \"track\": \"2\"}, {\"name\": \"1.mp3\", \"track\": \"1\"}]}")
+        http.ClientStubCtrl.on_get("/download/album/1.mp3", 200, "the first")
+        http.ClientStubCtrl.on_get("/advancedsearch.php", 200, "{\"response\": {\"docs\": []}}")
+        http.ClientStubCtrl.on_get("/v1/tracks/a/stream", 200, "not really music")
+        let orders = std.sync.Channel.unbounded<bloodlink.engine.Order>()
+        let news = std.sync.Channel.unbounded<bloodlink.engine.News>()
+        let folder = std.sys.temp_dir()
+        scope {
+            let task = fork { bloodlink.engine.run(orders, news, bloodlink.engine.Setup { tool: ["no such tool"], folder: folder.clone(), own_clients: false }) }
+            good = body(orders, news)
+            let _ = orders.send(.Quit)
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move news)
+    }
+    good
+}
+
+test "a_file_plays_to_its_end_and_tells_how_it_stands" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let good = with_engine(|orders, news| {
+            let _ = orders.send(.Play { serial: 7, song: a_file(), start_ms: 0 })
+            let first = wait(news, { n => n is .State { mood: .Playing, .. } })
+            let last = wait(news, { n => n is .Finished { .. } })
+            first is .Some(.State { serial: 7, length_ms: 500, arrived_ms: 500, .. }) && last is .Some(.Finished { serial: 7, cut: .None })
+        }, FRAMES)
+        assert good
+    }
+}
+
+test "a_song_is_searched_fetched_and_played" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let good = with_engine(|orders, news| {
+            let _ = orders.send(.Find { ask: 3, place: .Audius, words: "a", count: 5 })
+            let found = wait(news, { n => n is .Found { .. } })
+            if !(found is .Some(.Found { ask: 3, songs }) && songs.len() == 1 && songs[0].title == "Blue Rain" && songs[0].length_ms == 180_000) { return false }
+            let _ = orders.send(.Play { serial: 1, song: a_stream(), start_ms: 0 })
+            wait(news, { n => n is .State { mood: .Loading, .. } }).is_some() && wait(news, { n => n is .Finished { .. } }).is_some()
+        }, FRAMES)
+        assert good
+    }
+}
+
+test "only_the_song_asked_for_last_is_heard" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let good = with_engine(|orders, news| {
+            let _ = orders.send(.Play { serial: 1, song: a_stream(), start_ms: 0 })
+            let _ = orders.send(.Play { serial: 2, song: a_file(), start_ms: 0 })
+            wait(news, { n => n is .Finished { .. } }) is .Some(.Finished { serial: 2, .. })
+        }, FRAMES)
+        assert good
+    }
+}
+
+test "pause_seek_and_a_later_start_are_followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        // Ten seconds, which only end in time because of the jump.
+        let good = with_engine(|orders, news| {
+            let _ = orders.send(.Play { serial: 1, song: a_file(), start_ms: 5000 })
+            let begun = wait(news, { n => n is .State { mood: .Playing, .. } })
+            let _ = orders.send(.Pause { on: true })
+            let held = wait(news, { n => n is .State { mood: .Paused, .. } })
+            let _ = orders.send(.Seek { ms: 9700 })
+            let moved = wait(news, { n => n is .State { place_ms, .. } && place_ms >= 9000 })
+            let _ = orders.send(.Pause { on: false })
+            let done = wait(news, { n => n is .Finished { .. } })
+            begun is .Some(.State { place_ms, .. }) && place_ms >= 5000 && held.is_some() && moved is .Some(.State { mood: .Paused, .. }) && done.is_some()
+        }, 480_000)
+        assert good
+    }
+}
+
+test "what_cannot_be_played_is_told_and_the_next_song_plays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let good = with_engine(|orders, news| {
+            let bad = bloodlink.engine.Song { place: .YouTube, id: "--exec", title: "", artist: "", length_ms: 0 }
+            let _ = orders.send(.Play { serial: 1, song: bad.clone(), start_ms: 0 })
+            let told = wait(news, { n => n is .Failed { .. } })
+            // A tool that is not there.
+            let _ = orders.send(.Play { serial: 2, song: bloodlink.engine.Song { id: "dQw4w9WgXcQ", ..bad.clone() }, start_ms: 0 })
+            let again = wait(news, { n => n is .Failed { .. } })
+            let _ = orders.send(.Play { serial: 3, song: a_file(), start_ms: 0 })
+            told is .Some(.Failed { serial: 1, .. }) && again is .Some(.Failed { serial: 2, .. }) && wait(news, { n => n is .Finished { .. } }).is_some()
+        }, FRAMES)
+        assert good
+    }
+}
+
+test "a_place_that_a_broken_stream_never_sent_is_not_reached" {
+    // The first minute came, and then nothing more.
+    assert bloodlink.supply.reach_of(30_000, 64_000, true, true) == .Here
+    assert bloodlink.supply.reach_of(120_000, 64_000, true, true) == .Never
+    assert bloodlink.supply.reach_of(63_500, 64_000, true, true) == .Never
+}
+
+test "a_place_that_has_not_arrived_yet_is_waited_for" {
+    assert bloodlink.supply.reach_of(120_000, 64_000, false, false) == .Soon
+    assert bloodlink.supply.reach_of(64_000, 64_000, false, false) == .Here
+    // A whole song may be left at its end.
+    assert bloodlink.supply.reach_of(200_000, 190_000, true, false) == .Here
+}
+
+test "a_song_from_youtube_goes_on_as_a_copy_when_it_cannot_be_played" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let good = with_engine(|orders, news| {
+            let song = bloodlink.engine.Song { place: .YouTube, id: "dQw4w9WgXcQ", title: "Some Band - Blue Rain (Official Video)", artist: "SomeBandVEVO", length_ms: 181_000 }
+            let _ = orders.send(.Play { serial: 4, song, start_ms: 100 })
+            let other = wait(news, { n => n is .Replaced { .. } || n is .Failed { .. } })
+            let begun = wait(news, { n => n is .State { mood: .Playing, .. } })
+            let done = wait(news, { n => n is .Finished { .. } })
+            other is .Some(.Replaced { serial: 4, song: s }) && s.place == .Audius && s.title == "Blue Rain" && begun is .Some(.State { place_ms, .. }) &&
+                place_ms >= 100 && done is .Some(.Finished { serial: 4, cut: .None })
+        }, FRAMES)
+        assert good
+    }
+}
+
+test "a_song_is_heard_while_it_arrives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let good = with_engine(|orders, news| {
+            let song = bloodlink.engine.Song { id: "https://api.audius.co/v1/tracks/long/stream", ..a_stream() }
+            let _ = orders.send(.Play { serial: 5, song, start_ms: 0 })
+            wait(news, { n => n is .Finished { .. } || n is .Failed { .. } }) is .Some(.Finished { serial: 5, cut: .None })
+        }, FRAMES)
+        assert good
+    }
+}
+
+test "an_entry_of_the_archive_tells_its_songs_and_one_of_them_does_not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let good = with_engine(|orders, news| {
+            let album = bloodlink.engine.Song { place: .Archive, id: "album", title: "Album", artist: "", length_ms: 0 }
+            let _ = orders.send(.Play { serial: 1, song: album.clone(), start_ms: 0 })
+            let parts = wait(news, { n => n is .Parts { .. } })
+            let done = wait(news, { n => n is .Finished { .. } })
+            let _ = orders.send(.Play { serial: 2, song: bloodlink.engine.Song { id: "album/1.mp3", ..album.clone() }, start_ms: 0 })
+            let next = wait(news, { n => n is .Parts { .. } || n is .Finished { .. } })
+            parts is .Some(.Parts { serial: 1, songs }) && songs.len() == 2 && songs[0].id == "album/1.mp3" && done.is_some() && next is .Some(.Finished { serial: 2, .. })
+        }, FRAMES)
+        assert good
+    }
+}
+
+test "without_a_server_its_songs_are_not_found_and_not_played" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let good = with_engine(|orders, news| {
+            let _ = orders.send(.Find { ask: 1, place: .Server, words: "a", count: 5 })
+            let told = wait(news, { n => n is .Found { .. } || n is .NotFound { .. } })
+            let _ = orders.send(.Play { serial: 2, song: bloodlink.engine.Song { place: .Server, id: "mp3/1", ..a_stream() }, start_ms: 0 })
+            told is .Some(.NotFound { ask: 1, .. }) && wait(news, { n => n is .Failed { .. } }) is .Some(.Failed { serial: 2, .. })
+        }, FRAMES)
+        assert good
+    }
+}
+
+test "how_much_of_a_file_is_needed_and_heard" {
+    let g = bloodlink.engine.Grown { path: "", total: 10_000_000, kind: .Mp3, head: 1000, length_ms: 100_000, is_live: false }
+    assert bloodlink.engine.needed(g, 0) == 132_072
+    assert bloodlink.engine.needed(g, 50_000) == 5_263_144 && bloodlink.engine.needed(g, 100_000) == 10_000_000
+    assert bloodlink.engine.needed(bloodlink.engine.Grown { total: 0, ..g.clone() }, 0) == 132_072
+    assert bloodlink.engine.needed(bloodlink.engine.Grown { total: 500, ..g.clone() }, 0) == 500
+    assert bloodlink.supply.held_ms(5_000_000, 10_000_000, 100_000) == 45_000
+    assert bloodlink.supply.held_ms(100, 10_000_000, 100_000) == 0 && bloodlink.supply.held_ms(5, 0, 100) == 0
+}

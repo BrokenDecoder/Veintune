@@ -1,0 +1,123 @@
+/// A stand-in for Windows' sound, for tests. It has one file, whose frame number `i` is the sample
+/// `i / SCALE`, and a device that plays in step with the clock and can break.
+namespace speaker.fake
+
+pub const SCALE: f32 = 262_144.0
+const FRAMES_PER_MS: u64 = 48
+const NS_PER_MS: u64 = 1_000_000
+
+/// How a device breaks once it has played `after` frames.
+@derive(Copy)
+pub enum Fault { None, Gone { after: u64, refuses: u64 }, Stuck { after: u64 } }
+
+struct State { fault: Fault, frames: u64, at: u64, queue: Vec<f32>, heard: Vec<f32>, since: u64, opened: u64 }
+
+/// What a test asks the stand-in.
+pub service Control {
+    /// Every sample of the left channel that was played.
+    fn heard() -> Vec<f32>
+    /// How often a device was opened.
+    fn opened() -> u64
+}
+
+priv fn broken(s: State) -> bool {
+    match s.fault {
+        .None => false,
+        .Gone { after, .. } | .Stuck { after } => s.heard.len() >= after,
+    }
+}
+
+/// Plays what was due since the last call.
+priv fn run(mut s: State, now: u64) {
+    let due = std.num.min((now - s.since) / NS_PER_MS * FRAMES_PER_MS, s.queue.len())
+    s.since = now
+    if broken(s) { return }
+    s.heard.append_move(s.queue.slice(0, due))
+    s.queue = s.queue.slice(due, s.queue.len())
+}
+
+/// Opens the device, unless it is still away.
+priv fn plug(mut s: State, now: u64) -> Option<speaker.OutputHandle> {
+    if broken(s) {
+        if s.fault is .Gone { after, refuses } && refuses > 0 {
+            s.fault = .Gone { after, refuses: refuses - 1 }
+            return .None
+        }
+        s.fault = .None
+    }
+    s.opened += 1
+    s.since = now
+    s.queue = []
+    .Some(speaker.output_handle(1))
+}
+
+priv fn accept(mut s: State, pcm: [f32]) -> i32 {
+    if broken(s) { return if s.fault is .Stuck { .. } { 0 } else { -1 } }
+    for i in 0..pcm.len / 2 { s.queue.push(pcm[2 * i]) }
+    1
+}
+
+/// Takes up to `room` frames of the file: the number of the first, and how many.
+priv fn take(mut s: State, room: u64) -> (u64, u64) {
+    let from = s.at
+    let n = std.num.min(room, s.frames - from)
+    s.at += n
+    (from, n)
+}
+
+priv fn write(mut out: [f32], from: u64, n: u64) -> i64 {
+    for i in 0..n {
+        let x = (from + i).to_f64().to_f32() / SCALE
+        out[2 * i] = x
+        out[2 * i + 1] = x
+    }
+    (2 * n).to_i64()
+}
+
+priv fn begin(fault: Fault, frames: u64) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex<State>(State { fault, frames, at: 0, queue: [], heard: [], since: 0, opened: 0 })
+}
+
+/// Windows with a file of `frames` frames and a device with `fault`.
+pub layer Windows(fault: Fault, frames: u64): speaker.Windows, Control needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = begin(fault, frames)
+    fn heard() -> Vec<f32> { std.sync.Shared.with_mutex(state) { s => s.heard.clone() } }
+    fn opened() -> u64 { std.sync.Shared.with_mutex(state) { s => s.opened } }
+    fn decoder_open() -> Option<speaker.DecoderHandle> { .Some(speaker.decoder_handle(1)) }
+    fn decoder_close(_d: speaker.DecoderHandle) {}
+    fn decoder_flush(_d: speaker.DecoderHandle) {}
+    fn decode(_d: speaker.DecoderHandle, _packet: [u8], mut _out: [f32]) -> i64 { -1 }
+    fn output_open() -> Option<speaker.OutputHandle> {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(state) { s => plug(mut s, now) }
+    }
+    fn output_waiting(_o: speaker.OutputHandle) -> i64 {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(state) { s =>
+            run(mut s, now)
+            s.queue.len().to_i64()
+        }
+    }
+    fn output_write(_o: speaker.OutputHandle, pcm: [f32]) -> i32 { std.sync.Shared.with_mutex(state) { s => accept(mut s, pcm) } }
+    fn output_pause(_o: speaker.OutputHandle, _on: i32) {}
+    fn output_clear(_o: speaker.OutputHandle) { std.sync.Shared.with_mutex(state) { s => s.queue = [] } }
+    fn output_close(_o: speaker.OutputHandle) { std.sync.Shared.with_mutex(state) { s => s.queue = [] } }
+    fn file_open(_path: [u8]) -> Option<speaker.FileHandle> { .Some(speaker.file_handle(1)) }
+    /// As if it had arrived whole at once.
+    fn file_open_growing(_path: [u8], _total: i64, _kind: i32) -> Option<speaker.FileHandle> { .Some(speaker.file_handle(1)) }
+    fn file_ready(_f: speaker.FileHandle, _margin: i64) -> i32 { 1 }
+    fn file_arrived(_f: speaker.FileHandle) -> i64 { 0 }
+    fn file_over(_f: speaker.FileHandle) {}
+    fn file_length(_f: speaker.FileHandle) -> i64 { (frames / FRAMES_PER_MS).to_i64() }
+    fn file_seek(_f: speaker.FileHandle, ms: i64) -> i32 {
+        std.sync.Shared.with_mutex(state) { s => s.at = std.num.min(ms.to_u64() * FRAMES_PER_MS, s.frames) }
+        0
+    }
+    fn file_read(_f: speaker.FileHandle, mut out: [f32]) -> i64 {
+        let room = out.len / 2
+        let (from, n) = std.sync.Shared.with_mutex(state) { s => take(mut s, room) }
+        write(mut out, from, n)
+    }
+    fn file_close(_f: speaker.FileHandle) {}
+    fn key() -> i32 { 0 }
+}

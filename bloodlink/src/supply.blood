@@ -1,0 +1,217 @@
+/// Decoded sound from any source: Opus packets as they arrive, or a file that Windows decodes.
+namespace bloodlink.supply
+
+/// What to play.
+pub enum What {
+    Opus { source: voice.source.Source }
+    File { path: str }
+    /// A file that is still being written. `total` is its size in the end, 0 for a station, which has none.
+    Growing { path: str, total: u64, kind: speaker.Kind, length_ms: u64 }
+}
+
+/// What Windows reads at a time from a growing file.
+const MARGIN: u64 = 65_536
+/// A jump into a growing file stays this far behind what has arrived, as places are only estimated.
+const SLACK_MS: u64 = 5_000
+
+/// What is known of a growing file. `over` tells that no more comes, and `broke` why that was too early.
+priv struct Growth { total: u64, length_ms: u64, over: bool, broke: Option<str> }
+
+/// 80 ms of 20 ms packets, which RFC 7845 wants decoded and thrown away before a jump's target.
+const LEAD_IN: u64 = 4
+/// Damaged packets in a row, about a second of them, after which the song counts as broken.
+const MOST_BAD: u64 = 50
+const SAMPLES_PER_MS: u64 = 48
+/// Loudness is written in 256ths of a decibel.
+const GAIN_UNIT: f64 = 256.0
+
+/// `place` counts the frames of a file that were handed out, and `bad` damaged packets in a row.
+pub linear struct Supply {
+    priv deck: voice.deck.Deck,
+    priv tap: voice.source.Tap,
+    priv decoder: speaker.Decoder,
+    priv file: Option<speaker.File>,
+    priv place: u64,
+    priv ended: bool,
+    priv bad: u64,
+    priv growth: Option<Growth>,
+}
+
+/// Whether a place in the song can be played: now, once more has arrived, or never.
+@derive(Copy, Eq)
+pub enum Reach { Here, Soon, Never }
+
+/// Less than this before a stream's early end is not worth a jump.
+const WORTH_MS: u64 = 1_000
+
+pub enum Piece { Sound { pcm: Vec<f32> }, Later, Over }
+
+/// A file as Opus packets when it holds them, or else as whatever Windows makes of it, and how long it plays.
+pub fn file(path: str) -> (What, u64) needs { speaker.Windows, std.sys.Fs } fails { speaker.Trouble } {
+    if (try voice.source.length_of_file(path)) is .Ok(ms) { return (.Opus { source: .File { path: path.clone() } }, ms) }
+    let f = speaker.open_file(path)?
+    let ms = speaker.file_length(f)
+    speaker.close_file(move f)
+    (.File { path: path.clone() }, ms)
+}
+
+priv fn hold(mut s: Supply, move f: speaker.File) needs { speaker.Windows } {
+    match move std.mem.replace(mut s.file, .Some(move f)) {
+        .Some(old) => speaker.close_file(move old),
+        .None => {},
+    }
+}
+
+/// Tells that no more will be written to a growing file; `why` when that is too early.
+pub fn over(mut s: Supply, why: Option<str>) needs { speaker.Windows } {
+    if s.growth is .Some(g) { s.growth = .Some(Growth { over: true, broke: why.clone(), ..g }) }
+    if s.file is .Some(f) { speaker.over(f) }
+}
+
+/// Opens a song `from_ms` into it. What arrives bit by bit is passed over up to there.
+pub fn open(what: What, from_ms: u64) -> Supply needs { speaker.Windows, std.sys.Process, std.sys.Fs } fails { voice.codec.Refused, speaker.Trouble } {
+    let s = Supply {
+        deck: voice.deck.create(from_ms), tap: voice.source.idle(), decoder: speaker.decoder()?, file: .None, place: 0, ended: false, bad: 0, growth: .None,
+    }
+    errdefer close(move s)
+    match what {
+        .Opus { source } => voice.source.start(mut s.tap, source, mut s.deck)?,
+        .File { path } => {
+            let f = speaker.open_file(path)?
+            hold(mut s, move f)
+            if from_ms > 0 { seek(mut s, from_ms)? }
+        },
+        .Growing { path, total, kind, length_ms } => {
+            let f = speaker.open_growing(path, total, kind)?
+            hold(mut s, move f)
+            s.growth = .Some(Growth { total, length_ms, over: false, broke: .None })
+            if from_ms > 0 { seek(mut s, from_ms)? }
+        },
+    }
+    s
+}
+
+pub fn close(move s: Supply) needs { speaker.Windows, std.sys.Process } {
+    let Supply { deck: _, tap, decoder, file, place: _, ended: _, bad: _, growth: _ } = move s
+    voice.source.close(move tap)
+    speaker.close_decoder(move decoder)
+    match move file {
+        .Some(f) => speaker.close_file(move f),
+        .None => {},
+    }
+}
+
+/// Reads what has arrived, without waiting.
+pub fn pump(mut s: Supply) needs { std.sys.Process } fails { voice.codec.Refused } { voice.source.pump(mut s.tap, mut s.deck)? }
+
+/// Why the sound broke off early, if it did.
+pub fn cut(s: Supply) -> Option<str> { if s.growth is .Some(g) { g.broke.clone() } else { s.tap.cut.clone() } }
+
+/// Whether the next `ms` can be played without waiting for more to arrive.
+pub fn holds(mut s: Supply, ms: u64) -> bool needs { speaker.Windows } {
+    if s.file is .Some(f) { return s.growth.is_none() || speaker.is_ready(f, 2 * MARGIN) }
+    voice.deck.holds(mut s.deck, ms)
+}
+
+/// The change in loudness that the file asks for.
+pub fn gain(s: Supply) -> f32 { speaker.loud.factor(voice.deck.notes(s.deck).gain.to_f64() / GAIN_UNIT) }
+
+/// The place of the next piece, in milliseconds.
+pub fn position(s: Supply) -> u64 { if s.file.is_some() { s.place / SAMPLES_PER_MS } else { voice.deck.position(s.deck) } }
+
+/// The part of a packet's samples that belongs to the song. `place` is that of its first frame.
+fn within(pcm: Vec<f32>, place: u64, skip: u64, end: Option<u64>) -> Vec<f32> {
+    let frames = pcm.len() / 2
+    let from = std.num.min(skip - std.num.min(skip, place), frames)
+    let last = end ?? std.u64.MAX
+    let to = std.num.min(frames, last - std.num.min(last, place))
+    if from >= to { [] } else { pcm.slice(2 * from, 2 * to) }
+}
+
+/// A packet's sound, or silence of the same length when it is damaged.
+priv fn decoded(mut s: Supply, packet: Vec<u8>) -> Vec<f32> needs { speaker.Windows } fails { speaker.Trouble } {
+    match try speaker.decode(s.decoder, packet) {
+        .Ok(pcm) => {
+            s.bad = 0
+            pcm.clone()
+        },
+        .Err(e) => {
+            s.bad += 1
+            if s.bad == MOST_BAD { fail e.clone() }
+            Vec.filled(2 * voice.deck.lasts(packet), 0.0)
+        },
+    }
+}
+
+/// The next bit of sound.
+pub fn next(mut s: Supply) -> Piece needs { speaker.Windows } fails { speaker.Trouble } {
+    if s.file is .Some(f) {
+        if s.ended { return .Over }
+        if s.growth.is_some() && !speaker.is_ready(f, MARGIN) { return .Later }
+        let pcm = speaker.read_file(f)?
+        s.ended = pcm.is_empty()
+        s.place += pcm.len() / 2
+        return if s.ended { .Over } else { .Sound { pcm } }
+    }
+    let .Some(packet) = voice.deck.peek(mut s.deck) else { return if voice.deck.is_over(s.deck) { .Over } else { .Later } }
+    let place = voice.deck.place(s.deck)
+    let end = voice.deck.end(s.deck)
+    let pcm = decoded(mut s, packet)?
+    voice.deck.advance(mut s.deck)
+    .Sound { pcm: within(pcm, place, voice.deck.notes(s.deck).skip, end) }
+}
+
+/// `arrived_ms` is how much there is, and `broken` tells that the stream broke off there.
+fn reach_of(to_ms: u64, arrived_ms: u64, complete: bool, broken: bool) -> Reach {
+    if broken { return if to_ms + WORTH_MS > arrived_ms { .Never } else { .Here } }
+    if to_ms <= arrived_ms || complete { .Here } else { .Soon }
+}
+
+/// The milliseconds that `bytes` of a growing file hold, safely.
+fn held_ms(bytes: u64, total: u64, length_ms: u64) -> u64 {
+    if total == 0 || length_ms == 0 { return 0 }
+    let ms = (std.num.min(bytes, total).to_f64() / total.to_f64() * length_ms.to_f64()).to_u64()
+    ms - std.num.min(ms, SLACK_MS)
+}
+
+priv fn grown_ms(s: Supply, g: Growth) -> u64 needs { speaker.Windows } {
+    if g.over && g.broke.is_none() { return g.length_ms }
+    if s.file is .Some(f) { held_ms(speaker.arrived(f), g.total, g.length_ms) } else { 0 }
+}
+
+pub fn reach(s: Supply, to_ms: u64) -> Reach needs { speaker.Windows } {
+    if s.growth is .Some(g) {
+        if g.total == 0 { return if g.over && g.broke.is_none() { .Here } else { .Never } }
+        return reach_of(to_ms, grown_ms(s, g), g.over, g.broke.is_some())
+    }
+    if s.file.is_some() { return .Here }
+    reach_of(to_ms, voice.deck.length(s.deck), voice.deck.is_complete(s.deck), s.tap.cut.is_some())
+}
+
+/// How much has arrived, in milliseconds, and whether more is being read just now.
+pub fn arrived(s: Supply) -> (u64, bool) needs { speaker.Windows } {
+    if s.growth is .Some(g) { return (grown_ms(s, g), true) }
+    (voice.deck.length(s.deck), voice.deck.wants(s.deck))
+}
+
+/// Whether nothing is missing: a file, or a stream that came to its proper end.
+pub fn is_whole(s: Supply) -> bool {
+    if s.growth is .Some(g) { return g.over && g.broke.is_none() }
+    s.file.is_some() || (voice.deck.is_complete(s.deck) && s.tap.cut.is_none())
+}
+
+/// Goes to `ms`, or to the end of what has arrived.
+pub fn seek(mut s: Supply, ms: u64) needs { speaker.Windows } fails { speaker.Trouble } {
+    if s.file is .Some(f) {
+        speaker.seek_file(f, ms)?
+        s.place = ms * SAMPLES_PER_MS
+        s.ended = false
+        return
+    }
+    if !voice.deck.seek(mut s.deck, std.num.min(ms, voice.deck.length(s.deck))) { return }
+    speaker.restart(s.decoder)
+    for p in voice.deck.lead_in(s.deck, LEAD_IN) {
+        // A damaged one only makes the start less clean.
+        speaker.decode(s.decoder, p) catch { speaker.Trouble { .. } => continue }
+    }
+}

@@ -1,0 +1,82 @@
+/// All filters of one player, in the order Lavalink runs them: the last of its list first.
+namespace sound.chain
+
+/// Settings that no filter can work with.
+pub struct Unusable { why: str }
+
+@derive(Copy)
+pub struct Swing { hz: f32 = 2.0, depth: f32 = 0.5 }
+
+/// What is switched on. `timescale` is not here yet.
+pub struct Settings {
+    volume: f32 = 1.0,
+    equalizer: Vec<f32> = [],
+    karaoke: Option<sound.effects.KaraokeSettings> = .None,
+    tremolo: Option<Swing> = .None,
+    vibrato: Option<Swing> = .None,
+    distortion: Option<sound.effects.Distortion> = .None,
+    rotation_hz: f64 = 0.0,
+    mix: Option<sound.effects.Mix> = .None,
+    smoothing: f32 = 0.0,
+}
+
+/// A list holds one filter when it is on and none when it is off.
+pub struct Chain {
+    priv volume: f32,
+    priv equalizer: Vec<sound.equalizer.Equalizer>,
+    priv karaoke: Vec<sound.effects.Karaoke>,
+    priv tremolo: Vec<sound.effects.Tremolo>,
+    priv vibrato: Vec<sound.effects.Vibrato>,
+    priv distortion: Option<sound.effects.Distortion>,
+    priv rotation: Vec<sound.effects.Rotation>,
+    priv mix: Option<sound.effects.Mix>,
+    priv low_pass: Vec<sound.effects.LowPass>,
+}
+
+const FASTEST_VIBRATO: f32 = 14.0
+
+/// The swing to use; nothing when its depth is 0, which upstream counts as off.
+priv fn checked(s: Option<Swing>, name: str, fastest: f32) -> Option<Swing> fails { Unusable } {
+    let .Some(x) = s else { return .None }
+    if x.depth == 0.0 { return .None }
+    if !(x.depth > 0.0 && x.depth <= 1.0) { fail Unusable { why: "the depth of $name must be from 0 to 1" } }
+    if !(x.hz > 0.0 && x.hz <= fastest) { fail Unusable { why: "the frequency of $name is out of range" } }
+    .Some(x)
+}
+
+/// Prepares the filters that `s` asks for.
+pub fn create(s: Settings) -> Chain fails { Unusable } {
+    let tremolo = checked(s.tremolo, "tremolo", std.f32.MAX)?
+    let vibrato = checked(s.vibrato, "vibrato", FASTEST_VIBRATO)?
+    let has_bands = s.equalizer.filter { g => g != 0.0 }.len() > 0
+    Chain {
+        volume: s.volume,
+        equalizer: if has_bands { [sound.equalizer.create(s.equalizer)] } else { [] },
+        karaoke: match s.karaoke { .Some(k) => [sound.effects.karaoke(k)], .None => [] },
+        tremolo: match tremolo { .Some(t) => [sound.effects.tremolo(t.hz, t.depth)], .None => [] },
+        vibrato: match vibrato { .Some(v) => [sound.effects.vibrato(v.hz, v.depth)], .None => [] },
+        distortion: s.distortion,
+        rotation: if s.rotation_hz != 0.0 { [sound.effects.rotation(s.rotation_hz)] } else { [] },
+        mix: s.mix,
+        low_pass: if s.smoothing > 1.0 { [sound.effects.low_pass(s.smoothing)] } else { [] },
+    }
+}
+
+/// Whether any filter is switched on.
+pub fn is_on(c: Chain) -> bool {
+    c.volume != 1.0 || !c.equalizer.is_empty() || !c.karaoke.is_empty() || !c.tremolo.is_empty() || !c.vibrato.is_empty()
+        || c.distortion.is_some() || !c.rotation.is_empty() || c.mix.is_some() || !c.low_pass.is_empty()
+}
+
+/// Works on stereo samples in place.
+pub fn apply(mut c: Chain, mut pcm: Vec<f32>) {
+    for x in mut c.low_pass { sound.effects.smooth(mut x, mut pcm) }
+    if c.mix is .Some(x) { sound.effects.mix(mut pcm, x) }
+    for x in mut c.rotation { sound.effects.rotate(mut x, mut pcm) }
+    if c.distortion is .Some(x) { sound.effects.distort(mut pcm, x) }
+    for x in mut c.vibrato { sound.effects.waver(mut x, mut pcm) }
+    for x in mut c.tremolo { sound.effects.tremble(mut x, mut pcm) }
+    for x in mut c.karaoke { sound.effects.remove_voice(mut x, mut pcm) }
+    for x in mut c.equalizer { sound.equalizer.apply(mut x, mut pcm) }
+    sound.effects.volume(mut pcm, c.volume)
+}

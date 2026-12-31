@@ -1,0 +1,170 @@
+/// One track's packets: read ahead, kept for a while for seeking back, and handed out in order.
+namespace voice.deck
+
+/// Packets read ahead: about five minutes.
+const AHEAD: u64 = 15_000
+/// Packets kept behind before half of them go: about half an hour.
+const BEHIND: u64 = 90_000
+const SAMPLES_PER_MS: u64 = 48
+/// How many first bytes tell the containers apart.
+pub const MAGIC: u64 = 4
+const WEBM_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3]
+
+@derive(Copy)
+priv enum Kind { Unknown, Webm, Ogg }
+
+pub struct Deck {
+    kind: Kind,
+    /// First bytes, until there are enough to tell the kind.
+    head: Vec<u8>,
+    webm: voice.webm.Webm,
+    ogg: voice.ogg.Ogg,
+    packets: Vec<Vec<u8>>,
+    /// The next packet, its place in samples, and the place of `packets[0]`.
+    at: u64,
+    place: u64,
+    base: u64,
+    /// Samples of all packets that were ever fed.
+    total: u64,
+    /// Where playing starts; packets before it are passed over.
+    from: u64,
+    /// Nothing more will be fed.
+    complete: bool,
+}
+
+/// An empty deck that starts at `from_ms`.
+pub fn create(from_ms: u64) -> Deck {
+    Deck {
+        kind: .Unknown, head: [], webm: voice.webm.create(), ogg: voice.ogg.create(), packets: [], at: 0, place: 0,
+        base: 0, total: 0, from: from_ms * SAMPLES_PER_MS, complete: false,
+    }
+}
+
+priv fn kind_of(start: [u8]) -> Kind fails { voice.codec.Refused } {
+    if std.bytes.starts_with(start, WEBM_MAGIC) { return .Webm }
+    if std.bytes.starts_with(start, std.bytes.of_str("OggS")) { return .Ogg }
+    fail voice.codec.refused("the audio is neither WebM nor Ogg")
+}
+
+/// Refuses a stream whose first bytes are of neither container.
+pub fn check_start(start: [u8]) fails { voice.codec.Refused } { let _ = kind_of(start)? }
+
+/// Adds packets behind the others.
+priv fn append(mut d: Deck, move fresh: Vec<Vec<u8>>) {
+    for p in fresh { d.total += lasts(p) }
+    d.packets.append_move(move fresh)
+}
+
+/// Takes in bytes of a WebM or Ogg stream.
+pub fn feed(mut d: Deck, bytes: [u8]) fails { voice.codec.Refused } {
+    let data = bytes.to_vec()
+    if d.kind is .Unknown {
+        d.head.push_bytes(bytes)
+        if d.head.len() < MAGIC { return }
+        data = std.mem.take(mut d.head)
+        d.kind = kind_of(data)?
+    }
+    let fresh = if d.kind is .Webm { voice.webm.feed(mut d.webm, data)? } else { voice.ogg.feed(mut d.ogg, data)? }
+    append(mut d, move fresh)
+}
+
+/// Says that nothing more will be fed.
+pub fn finish(mut d: Deck) fails { voice.codec.Refused } {
+    if d.kind is .Ogg { append(mut d, voice.ogg.finish(mut d.ogg)?) }
+    d.complete = true
+}
+
+/// Whether reading more now is worthwhile.
+pub fn wants(d: Deck) -> bool { !d.complete && (d.packets.len() - d.at < AHEAD || d.place < d.from) }
+
+/// How many samples a packet lasts.
+pub fn lasts(packet: [u8]) -> u64 { voice.opus.samples(packet) ?? voice.opus.USUAL_SAMPLES }
+
+/// Passes over what lies before the start.
+priv fn settle(mut d: Deck) {
+    while d.at < d.packets.len() {
+        let len = lasts(d.packets[d.at])
+        if d.place + len > d.from { return }
+        d.place += len
+        d.at += 1
+    }
+}
+
+/// The next packet, which stays until `advance`.
+pub fn peek(mut d: Deck) -> Option<Vec<u8>> {
+    settle(mut d)
+    if d.at == d.packets.len() { return .None }
+    .Some(d.packets[d.at].clone())
+}
+
+/// Counts the packet from `peek` as played, and lets go of packets long past.
+pub fn advance(mut d: Deck) {
+    if d.at == d.packets.len() { return }
+    d.place += lasts(d.packets[d.at])
+    d.at += 1
+    if d.at < BEHIND { return }
+    let cut = BEHIND / 2
+    for i in 0..cut { d.base += lasts(d.packets[i]) }
+    d.packets = d.packets.slice(cut, d.packets.len())
+    d.at -= cut
+}
+
+/// Moves to `ms`; `false` when that part is gone and the source has to be read again.
+pub fn seek(mut d: Deck, ms: u64) -> bool {
+    let to = ms * SAMPLES_PER_MS
+    if to < d.base { return false }
+    d.at = 0
+    d.place = d.base
+    d.from = to
+    settle(mut d)
+    true
+}
+
+/// Where playing stands, in milliseconds.
+pub fn position(d: Deck) -> u64 { std.num.max(d.place, d.from) / SAMPLES_PER_MS }
+
+/// Whether the next `ms` have arrived, or everything has.
+pub fn holds(mut d: Deck, ms: u64) -> bool {
+    if d.complete { return true }
+    settle(mut d)
+    let want = ms * SAMPLES_PER_MS
+    let have: u64 = 0
+    for i in d.at..d.packets.len() {
+        if have >= want { break }
+        have += lasts(d.packets[i])
+    }
+    have >= want
+}
+
+/// How long everything fed so far plays, in milliseconds.
+pub fn length(d: Deck) -> u64 { d.total / SAMPLES_PER_MS }
+
+/// Whether nothing more will arrive.
+pub fn is_complete(d: Deck) -> bool { d.complete }
+
+/// Whether everything was fed and played.
+pub fn is_over(d: Deck) -> bool { d.complete && d.at == d.packets.len() }
+
+/// What the file says about its sound.
+pub fn notes(d: Deck) -> voice.opus.Notes { if d.kind is .Webm { d.webm.notes } else { d.ogg.notes } }
+
+/// The place of the next packet, in samples.
+pub fn place(d: Deck) -> u64 { d.place }
+
+/// Up to `count` packets before the next one. A decoder that is given them first sounds right from
+/// the next packet on.
+pub fn lead_in(d: Deck, count: u64) -> Vec<Vec<u8>> { d.packets.slice(d.at - std.num.min(d.at, count), d.at) }
+
+/// More than any last packet has; an end that would cut more is a mistake in the file.
+const MOST_CUT: u64 = 5760
+const NEAR: u64 = 50
+
+/// Where the sound ends, in samples, once everything has arrived and the end is near.
+pub fn end(d: Deck) -> Option<u64> {
+    if !d.complete || d.packets.len() - d.at > NEAR { return .None }
+    let total = d.place
+    for i in d.at..d.packets.len() { total += lasts(d.packets[i]) }
+    let said = notes(d)
+    let end = said.end ?? (total - std.num.min(total, said.trim))
+    if end >= total || total - end > MOST_CUT { .None } else { .Some(end) }
+}

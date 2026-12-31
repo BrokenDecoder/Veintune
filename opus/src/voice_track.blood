@@ -1,0 +1,188 @@
+/// One channel of speech, from its notes and pulses to sound at 8, 12 or 16 kHz (RFC 6716, 4.2.7.9).
+namespace opus.voice_track
+
+const ORDER: u64 = 16
+const MOST_GAIN: i64 = 63
+const OFFSETS: [i64; 4] = [100, 240, 32, 100]
+const SCALES: [i64; 3] = [15565, 12288, 8192]
+const TAPS: u64 = 5
+/// 20 ms of sound is kept, with room for the first half of the frame that follows.
+const ROOM: u64 = 480
+
+pub struct Track {
+    priv size: opus.speech_notes.Size
+    pub before: opus.speech_notes.Before
+    priv sound: Vec<i64>
+    priv filter: Vec<i64>
+    priv lines: Vec<i64>
+    priv gain: i64
+    priv gain_step: i64
+    priv fresh: bool
+    pub up: opus.upsample.Upsampler
+}
+
+pub fn create() -> Track {
+    Track {
+        size: opus.speech_notes.Size { khz: 0, parts: 0 }, before: opus.speech_notes.Before {}, sound: Vec.filled(ROOM, 0), filter: Vec.filled(ORDER, 0),
+        lines: Vec.filled(ORDER, 0), gain: 65536, gain_step: 10, fresh: true, up: opus.upsample.create(16),
+    }
+}
+
+pub fn khz(t: Track) -> u64 { t.size.khz }
+
+/// Makes ready for frames of another size. Another rate forgets the sound before.
+pub fn resize(mut t: Track, s: opus.speech_notes.Size) {
+    if t.size.khz != s.khz {
+        t.up = opus.upsample.create(s.khz)
+        forget(mut t)
+    }
+    t.size = s
+}
+
+/// Drops the sound before, as after a pause in this channel.
+pub fn forget(mut t: Track) {
+    t.sound = Vec.filled(ROOM, 0)
+    t.filter = Vec.filled(ORDER, 0)
+    t.gain_step = 10
+    t.fresh = true
+}
+
+priv fn gains(mut t: Track, n: opus.speech_notes.Notes, follows: bool) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for k in 0..n.gains.len() {
+        if k == 0 && !follows {
+            t.gain_step = std.num.max(n.gains[0], t.gain_step - 16)
+        } else {
+            let change = n.gains[k] - 4
+            let double = 8 + t.gain_step
+            t.gain_step += if change > double { 2 * change - double } else { change }
+        }
+        t.gain_step = std.num.clamp(t.gain_step, 0, MOST_GAIN)
+        out.push(opus.fixed.power(std.num.min(opus.fixed.mulwb(1907825, t.gain_step) + 2090, 3967)))
+    }
+    out
+}
+
+/// The filters of the two halves of the frame.
+priv fn filters(mut t: Track, mut n: opus.speech_notes.Notes) -> (Vec<i64>, Vec<i64>) {
+    let lines = opus.shape.frequencies(opus.speech_notes.wide(t.size), n.shape)
+    let second = opus.shape.filter(lines)
+    if t.fresh { n.between = 4 }
+    let first = if n.between < 4 {
+        opus.shape.filter([t.lines[i] + (n.between * (lines[i] - t.lines[i]) >> 2) for i in 0..lines.len()])
+    } else {
+        second.clone()
+    }
+    t.lines = lines
+    (first, second)
+}
+
+priv fn lags(t: Track, n: opus.speech_notes.Notes) -> Vec<u64> {
+    let khz = t.size.khz.to_i64()
+    let out: Vec<u64> = []
+    for k in 0..t.size.parts {
+        let bend = match (khz == 8, t.size.parts == 4) {
+            (true, true) => opus.silk_tables.LAGS_NB[k * 11 + n.contour],
+            (true, false) => opus.silk_tables.LAGS_10_NB[k * 3 + n.contour],
+            (false, true) => opus.silk_tables.LAGS[k * 34 + n.contour],
+            (false, false) => opus.silk_tables.LAGS_10[k * 12 + n.contour],
+        }
+        out.push(std.num.clamp(2 * khz + n.lag + bend, 2 * khz, 18 * khz).to_u64())
+    }
+    out
+}
+
+/// The pulses with their signs and offsets, in 1/2^14.
+priv fn excitation(n: opus.speech_notes.Notes, pulses: Vec<i64>, size: u64) -> Vec<i64> {
+    let offset = OFFSETS[2 * (n.kind >> 1) + n.offset] << 4
+    let seed = n.seed
+    let out: Vec<i64> = Vec.with_capacity(size)
+    for i in 0..size {
+        seed = opus.fixed.wrap(907633515 + seed * 196314165)
+        let x = pulses[i] << 14
+        x += offset + (if x > 0 { -1280 } else if x < 0 { 1280 } else { 0 })
+        out.push(if seed < 0 { 0 - x } else { x })
+        seed = opus.fixed.wrap(seed + pulses[i])
+    }
+    out
+}
+
+/// Decodes one frame.
+pub fn decode(mut t: Track, mut c: opus.range.Coder, active: bool, leans: opus.speech_notes.Leans) -> Vec<i64> {
+    let follows = match leans { .Yes => true, _ => false }
+    let n = opus.speech_notes.read(mut c, mut t.before, t.size, active, leans)
+    let size = opus.speech_notes.length(t.size)
+    let pulses = opus.speech_notes.pulses(mut c, n, size)
+    let gains = gains(mut t, n, follows)
+    let (first, second) = filters(mut t, mut n)
+    let out = speak(mut t, n, excitation(n, pulses, size), gains, first, second)
+    let kept = 20 * t.size.khz
+    for i in 0..kept - size { t.sound[i] = t.sound[i + size] }
+    for i in 0..size { t.sound[kept - size + i] = out[i] }
+    t.fresh = false
+    out
+}
+
+/// Runs the pulses through the pitch and the filter, 5 ms at a time.
+priv fn speak(mut t: Track, n: opus.speech_notes.Notes, pulses: Vec<i64>, gains: Vec<i64>, first: Vec<i64>, second: Vec<i64>) -> Vec<i64> {
+    let part = 5 * t.size.khz
+    let kept = 20 * t.size.khz
+    let voiced = n.kind == opus.speech_notes.VOICED
+    let lags = if voiced { lags(t, n) } else { Vec.filled(t.size.parts, 0) }
+    let out: Vec<i64> = Vec.with_capacity(pulses.len())
+    let rest: Vec<i64> = Vec.filled(kept + pulses.len(), 0)
+    let at = kept
+    for k in 0..t.size.parts {
+        let a = if k < 2 { first } else { second }
+        let gain = gains[k]
+        let change = if gain != t.gain { opus.fixed.div(t.gain, gain, 16) } else { 65536 }
+        if change != 65536 { for i in 0..ORDER { t.filter[i] = opus.fixed.wrap(opus.fixed.mulww(change, t.filter[i])) } }
+        t.gain = gain
+        if voiced {
+            let back = lags[k] + TAPS / 2
+            if k == 0 || k == 2 && n.between < 4 {
+                if k == 2 { for i in 0..2 * part { t.sound[kept + i] = out[i] } }
+                let inverse = opus.fixed.inverse(gain, 47)
+                if k == 0 { inverse = opus.fixed.wrap(opus.fixed.mulwb(inverse, SCALES[n.scale]) << 2) }
+                whiten(t, mut rest, a, at, k * part + kept, back, inverse)
+            } else if change != 65536 {
+                for i in at - back..at { rest[i] = opus.fixed.wrap(opus.fixed.mulww(change, rest[i])) }
+            }
+        }
+        let taps = (8 << n.periodicity) - 8
+        let pull: Vec<i64> = if voiced { [opus.silk_tables.LTP_TAPS[TAPS * (taps + n.taps[k]) + i] << 7 for i in 0..TAPS] } else { [] }
+        for i in k * part..(k + 1) * part {
+            let x = pulses[i]
+            if voiced {
+                let sum: i64 = 2
+                let from = at - lags[k] + TAPS / 2
+                for j in 0..TAPS { sum += rest[from - j] * pull[j] >> 16 }
+                x = opus.fixed.wrap(x + (opus.fixed.wrap(sum) << 1))
+                rest[at] = opus.fixed.wrap(x << 1)
+            }
+            at += 1
+            out.push(ring(mut t.filter, a, x, gain >> 6))
+        }
+    }
+    out
+}
+
+/// Takes the filter back out of the sound before, for the pitch to repeat.
+priv fn whiten(t: Track, mut rest: Vec<i64>, a: Vec<i64>, at: u64, end: u64, back: u64, inverse: i64) {
+    for i in 1..back + 1 {
+        let p = end - i
+        let sum = t.sound[p] << 12
+        for j in 0..a.len() { sum -= a[j] * t.sound[p - 1 - j] }
+        rest[at - i] = opus.fixed.mulwb(inverse, opus.fixed.fit16(opus.fixed.round(opus.fixed.wrap(sum), 12)))
+    }
+}
+
+/// One sample through the filter. The newest result is last in `past`.
+priv fn ring(mut past: Vec<i64>, a: Vec<i64>, x: i64, gain: i64) -> i64 {
+    let sum = a.len().to_i64() >> 1
+    for j in 0..a.len() { sum += past[ORDER - 1 - j] * a[j] >> 16 }
+    let y = opus.fixed.fit(x + opus.fixed.fit(opus.fixed.wrap(sum) << 4))
+    for j in 1..ORDER { past[j - 1] = past[j] }
+    past[ORDER - 1] = y
+    opus.fixed.fit16(opus.fixed.round(opus.fixed.mulww(y, gain), 8))
+}

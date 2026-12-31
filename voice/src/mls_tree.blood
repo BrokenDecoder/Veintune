@@ -1,0 +1,445 @@
+/// The ratchet tree of an MLS group (RFC 9420 sections 4 and 7).
+///
+/// Nodes sit in one array: leaf `i` at `2 * i`, parents between. The tree is always a full one
+/// whose missing places are blank.
+namespace voice.mls_tree
+
+/// The numbers of the leaf sources.
+pub const FROM_KEY_PACKAGE: u64 = 1
+pub const FROM_UPDATE: u64 = 2
+pub const FROM_COMMIT: u64 = 3
+const BASIC_CREDENTIAL: u64 = 1
+/// More members than any call holds; keeps a hostile tree from using up memory.
+const MAX_NODES: u64 = 0x20000
+
+/// One member's place. `raw` is the encoded leaf; the other fields are read from it.
+pub struct Leaf {
+    raw: Vec<u8>,
+    encryption_key: Vec<u8>,
+    signature_key: Vec<u8>,
+    identity: Vec<u8>,
+    source: u64,
+    /// Filled only when the source is a commit.
+    parent_hash: Vec<u8>,
+    /// How much of `raw` the signature covers.
+    signed_len: u64,
+    signature: Vec<u8>,
+}
+
+/// A key shared by the members below it.
+pub struct Parent { key: Vec<u8>, parent_hash: Vec<u8>, unmerged: Vec<u64> }
+
+pub enum Node { Blank, Leaf { leaf: Leaf }, Parent { parent: Parent } }
+
+pub struct Tree { nodes: Vec<Node> }
+
+/// A node on the way up from a leaf, and its child on the other side.
+@derive(Copy)
+pub struct Step { node: u64, other: u64 }
+
+// Places in the array.
+
+priv fn level(x: u64) -> u64 {
+    let k: u64 = 0
+    while (x >> k) & 1 == 1 { k += 1 }
+    k
+}
+
+/// The top node of an array this wide.
+pub fn root(width: u64) -> u64 { width / 2 }
+
+priv fn left(x: u64) -> u64 requires x & 1 == 1 { x ^ (1 << (level(x) - 1)) }
+
+priv fn right(x: u64) -> u64 requires x & 1 == 1 { x ^ (3 << (level(x) - 1)) }
+
+priv fn parent_of(x: u64) -> u64 {
+    let k = level(x)
+    (x | (1 << k)) ^ (((x >> (k + 1)) & 1) << (k + 1))
+}
+
+priv fn sibling(x: u64) -> u64 {
+    let p = parent_of(x)
+    if x < p { right(p) } else { left(p) }
+}
+
+/// Whether `x` is `top` or below it.
+pub fn covers(top: u64, x: u64) -> bool {
+    let reach = (1 << level(top)) - 1
+    x + reach >= top && x <= top + reach
+}
+
+// Reading and writing.
+
+/// Reads one leaf.
+pub fn read_leaf(mut r: voice.codec.In) -> Leaf fails { voice.codec.Refused } {
+    let start = r.at
+    let encryption_key = voice.codec.vec(mut r)?
+    let signature_key = voice.codec.vec(mut r)?
+    if voice.codec.number(mut r, 2)? != BASIC_CREDENTIAL { fail voice.codec.refused("a credential is not basic") }
+    let identity = voice.codec.vec(mut r)?
+    // Versions, cipher suites, extensions, proposals and credentials the member can handle.
+    for _ in 0..5 { let _ = voice.codec.vec(mut r)? }
+    let source = voice.codec.number(mut r, 1)?
+    let parent_hash: Vec<u8> = []
+    if source == FROM_KEY_PACKAGE {
+        let _ = voice.codec.take(mut r, 16)?
+    } else if source == FROM_COMMIT {
+        parent_hash = voice.codec.vec(mut r)?
+    } else if source != FROM_UPDATE {
+        fail voice.codec.refused("a leaf has an unknown source")
+    }
+    let _ = voice.codec.vec(mut r)?
+    let signed_len = r.at - start
+    let signature = voice.codec.vec(mut r)?
+    Leaf {
+        raw: voice.codec.since(r, start), encryption_key, signature_key, identity, source, parent_hash,
+        signed_len, signature,
+    }
+}
+
+/// What a leaf's signature covers; a leaf made inside a group is bound to its place there.
+priv fn signed_part(content: [u8], source: u64, group_id: [u8], index: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(content)
+    if source != FROM_KEY_PACKAGE {
+        voice.codec.push_vec(mut out, group_id)
+        out.push_u32_be(index.to_u32())
+    }
+    voice.codec.done(move out)
+}
+
+/// Checks a leaf's signature.
+pub fn check_leaf(leaf: Leaf, group_id: [u8], index: u64) fails { voice.codec.Refused } {
+    let content = signed_part(leaf.raw.slice(0, leaf.signed_len), leaf.source, group_id, index)
+    voice.mls_crypto.check(leaf.signature_key, "LeafNodeTBS", content, leaf.signature)?
+}
+
+/// Makes and signs a leaf. `parent_hash` tells a commit's leaf from a key package's.
+pub fn make_leaf(
+    signer: voice.p256.KeyPair, encryption_key: [u8], identity: [u8], parent_hash: Option<Vec<u8>>, group_id: [u8], index: u64,
+) -> Leaf fails { voice.codec.Refused } {
+    let out = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut out, encryption_key)
+    voice.codec.push_vec(mut out, signer.public)
+    out.push_u16_be(BASIC_CREDENTIAL.to_u16())
+    voice.codec.push_vec(mut out, identity)
+    // MLS 1.0, cipher suite 2, no extensions, no proposals, basic credentials.
+    voice.codec.push_vec(mut out, [0, 1])
+    voice.codec.push_vec(mut out, [0, 2])
+    voice.codec.push_vec(mut out, [])
+    voice.codec.push_vec(mut out, [])
+    voice.codec.push_vec(mut out, [0, 1])
+    let source = if parent_hash.is_some() { FROM_COMMIT } else { FROM_KEY_PACKAGE }
+    out.push_byte(source.to_u8())
+    match parent_hash {
+        .Some(h) => voice.codec.push_vec(mut out, h),
+        // Valid from the start of time to its end, as the voice gateway asks.
+        .None => {
+            out.push_u64_be(0)
+            out.push_u64_be(std.u64.MAX)
+        },
+    }
+    voice.codec.push_vec(mut out, [])
+    let signature = voice.mls_crypto.sign(signer, "LeafNodeTBS", signed_part(out, source, group_id, index))
+    voice.codec.push_vec(mut out, signature)
+    let r = voice.codec.reading(out)
+    read_leaf(mut r)?
+}
+
+priv fn push_parent(mut out: std.bytes.Bytes, p: Parent, without: Vec<u64>) {
+    voice.codec.push_vec(mut out, p.key)
+    voice.codec.push_vec(mut out, p.parent_hash)
+    let leaves = std.bytes.Bytes.new()
+    for l in p.unmerged {
+        if !without.contains(l) { leaves.push_u32_be(l.to_u32()) }
+    }
+    voice.codec.push_vec(mut out, leaves)
+}
+
+priv fn read_parent(mut r: voice.codec.In) -> Parent fails { voice.codec.Refused } {
+    let key = voice.codec.vec(mut r)?
+    let parent_hash = voice.codec.vec(mut r)?
+    let list = voice.codec.reading(voice.codec.vec(mut r)?)
+    let unmerged: Vec<u64> = []
+    while voice.codec.left(list) > 0 {
+        let next = voice.codec.number(mut list, 4)?
+        if !unmerged.is_empty() && unmerged[unmerged.len() - 1] >= next {
+            fail voice.codec.refused("unmerged leaves are out of order")
+        }
+        unmerged.push(next)
+    }
+    Parent { key, parent_hash, unmerged }
+}
+
+/// The tree as the ratchet_tree extension carries it, without the blanks at its end.
+pub fn encode(t: Tree) -> Vec<u8> {
+    let used = t.nodes.len()
+    while used > 0 && is_blank(t, used - 1) { used -= 1 }
+    let list = std.bytes.Bytes.new()
+    for i in 0..used {
+        match t.nodes[i] {
+            .Blank => list.push_byte(0),
+            .Leaf { leaf } => {
+                list.push_bytes([1, 1])
+                list.push_bytes(leaf.raw)
+            },
+            .Parent { parent } => {
+                list.push_bytes([1, 2])
+                push_parent(mut list, parent, [])
+            },
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut out, list)
+    voice.codec.done(move out)
+}
+
+/// Reads a tree, filling it with blanks up to a full one.
+pub fn decode(bytes: [u8]) -> Tree fails { voice.codec.Refused } {
+    let outer = voice.codec.reading(bytes)
+    let list = voice.codec.reading(voice.codec.vec(mut outer)?)
+    voice.codec.finish(outer)?
+    let nodes: Vec<Node> = []
+    while voice.codec.left(list) > 0 {
+        if nodes.len() >= MAX_NODES { fail voice.codec.refused("a tree is too large") }
+        if voice.codec.number(mut list, 1)? == 0 {
+            nodes.push(.Blank)
+            continue
+        }
+        let kind = voice.codec.number(mut list, 1)?
+        if kind != 1 + (nodes.len() & 1) { fail voice.codec.refused("a tree node is in the wrong place") }
+        if kind == 1 {
+            nodes.push(.Leaf { leaf: read_leaf(mut list)? })
+        } else {
+            nodes.push(.Parent { parent: read_parent(mut list)? })
+        }
+    }
+    if nodes.is_empty() || nodes[nodes.len() - 1] is .Blank { fail voice.codec.refused("a tree ends in a blank") }
+    let width: u64 = 1
+    while width < nodes.len() { width = width * 2 + 1 }
+    while nodes.len() < width { nodes.push(.Blank) }
+    Tree { nodes }
+}
+
+// Looking at a tree.
+
+pub fn is_blank(t: Tree, x: u64) -> bool { t.nodes[x] is .Blank }
+
+/// The member at a leaf index.
+pub fn leaf_at(t: Tree, index: u64) -> Option<Leaf> {
+    if index >= t.nodes.len() / 2 + 1 { return .None }
+    match t.nodes[2 * index] {
+        .Leaf { leaf } => .Some(leaf.clone()),
+        .Blank | .Parent { .. } => .None,
+    }
+}
+
+/// The leaf indexes in use, with their members.
+pub fn members(t: Tree) -> Vec<(u64, Leaf)> {
+    let out: Vec<(u64, Leaf)> = []
+    for i in 0..t.nodes.len() / 2 + 1 {
+        if leaf_at(t, i) is .Some(leaf) { out.push((i, leaf)) }
+    }
+    out
+}
+
+/// The public key of a node that is not blank.
+pub fn key_of(t: Tree, x: u64) -> Vec<u8> {
+    match t.nodes[x] {
+        .Blank => [],
+        .Leaf { leaf } => leaf.encryption_key.clone(),
+        .Parent { parent } => parent.key.clone(),
+    }
+}
+
+/// The nodes whose keys together reach every member below `x`.
+pub fn resolution(t: Tree, x: u64) -> Vec<u64> {
+    match t.nodes[x] {
+        .Leaf { .. } => [x],
+        .Parent { parent } => {
+            let out: Vec<u64> = [x]
+            for l in parent.unmerged { out.push(2 * l) }
+            out
+        },
+        .Blank => {
+            if level(x) == 0 { return [] }
+            let out = resolution(t, left(x))
+            for y in resolution(t, right(x)) { out.push(y) }
+            out
+        },
+    }
+}
+
+/// The steps from a leaf to the root whose other side has anyone in it.
+pub fn path(t: Tree, index: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let x = 2 * index
+    let top = root(t.nodes.len())
+    while x != top {
+        let other = sibling(x)
+        x = parent_of(x)
+        if !resolution(t, other).is_empty() { out.push(Step { node: x, other }) }
+    }
+    out
+}
+
+/// The hash of the subtree at `x`, as if the leaves in `without` were blank.
+pub fn hash_at(t: Tree, x: u64, without: Vec<u64>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if level(x) == 0 {
+        out.push_byte(1)
+        out.push_u32_be((x / 2).to_u32())
+        let shown = if without.contains(x / 2) { Option<Leaf>.None } else { leaf_at(t, x / 2) }
+        match shown {
+            .Some(leaf) => {
+                out.push_byte(1)
+                out.push_bytes(leaf.raw)
+            },
+            .None => out.push_byte(0),
+        }
+        return voice.mls_crypto.hash(out)
+    }
+    out.push_byte(2)
+    match t.nodes[x] {
+        .Parent { parent } => {
+            out.push_byte(1)
+            push_parent(mut out, parent, without)
+        },
+        .Blank | .Leaf { .. } => out.push_byte(0),
+    }
+    voice.codec.push_vec(mut out, hash_at(t, left(x), without))
+    voice.codec.push_vec(mut out, hash_at(t, right(x), without))
+    voice.mls_crypto.hash(out)
+}
+
+/// The hash of the whole tree.
+pub fn tree_hash(t: Tree) -> Vec<u8> { hash_at(t, root(t.nodes.len()), []) }
+
+/// What the node below `p` must record about it; `other` is the child away from that node.
+priv fn parent_hash(t: Tree, p: Parent, other: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut out, p.key)
+    voice.codec.push_vec(mut out, p.parent_hash)
+    voice.codec.push_vec(mut out, hash_at(t, other, p.unmerged))
+    voice.mls_crypto.hash(out)
+}
+
+// Changing a tree. Each answers with a new one.
+
+priv fn with_node(t: Tree, x: u64, move node: Node) -> Tree {
+    let nodes = t.nodes.clone()
+    nodes[x] = node
+    Tree { nodes }
+}
+
+/// Puts a member at a leaf index.
+pub fn with_leaf(t: Tree, index: u64, leaf: Leaf) -> Tree { with_node(t, 2 * index, .Leaf { leaf: leaf.clone() }) }
+
+/// Every node above a leaf, whoever is on the other side.
+priv fn above(t: Tree, index: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let x = 2 * index
+    let top = root(t.nodes.len())
+    while x != top {
+        x = parent_of(x)
+        out.push(x)
+    }
+    out
+}
+
+/// Adds a member at the first free leaf, and tells which.
+pub fn add(t: Tree, leaf: Leaf) -> (Tree, u64) {
+    let nodes = t.nodes.clone()
+    let index: u64 = 0
+    while 2 * index < nodes.len() && !(nodes[2 * index] is .Blank) { index += 1 }
+    if 2 * index >= nodes.len() {
+        let width = nodes.len() * 2 + 1
+        while nodes.len() < width { nodes.push(.Blank) }
+    }
+    nodes[2 * index] = .Leaf { leaf: leaf.clone() }
+    let grown = Tree { nodes }
+    for x in above(grown, index) {
+        if grown.nodes[x] is .Parent { parent } {
+            let unmerged = parent.unmerged.clone()
+            unmerged.push(index)
+            unmerged.sort()
+            grown = with_node(grown, x, .Parent {
+                parent: Parent { key: parent.key.clone(), parent_hash: parent.parent_hash.clone(), unmerged }
+            })
+        }
+    }
+    (grown, index)
+}
+
+/// Removes a member, blanks what they knew, and drops an empty right half.
+pub fn remove(t: Tree, index: u64) -> Tree {
+    let nodes = t.nodes.clone()
+    nodes[2 * index] = .Blank
+    for x in above(t, index) { nodes[x] = .Blank }
+    while nodes.len() > 1 {
+        let half = nodes.len() / 2
+        let empty = true
+        for i in half + 1..nodes.len() {
+            if !(nodes[i] is .Blank) { empty = false }
+        }
+        if !empty { break }
+        nodes = nodes.slice(0, half)
+    }
+    Tree { nodes }
+}
+
+/// Puts new keys on a committer's path. Answers with the hash their new leaf must carry.
+pub fn with_path(t: Tree, index: u64, steps: Vec<Step>, keys: Vec<Vec<u8>>) -> (Tree, Vec<u8>) requires steps.len() == keys.len() {
+    let nodes = t.nodes.clone()
+    for x in above(t, index) { nodes[x] = .Blank }
+    let next = Tree { nodes }
+    let last: Vec<u8> = []
+    for i in 0..steps.len() {
+        let k = steps.len() - 1 - i
+        let made = Parent { key: keys[k].clone(), parent_hash: last, unmerged: [] }
+        last = parent_hash(next, made, steps[k].other)
+        next = with_node(next, steps[k].node, .Parent { parent: made })
+    }
+    (next, last)
+}
+
+/// Whether some node below `child` names `p` as its parent.
+priv fn vouched(t: Tree, p: Parent, child: u64, other: u64) -> bool {
+    let want = parent_hash(t, p, other)
+    let below = resolution(t, child)
+    let late: Vec<u64> = []
+    for l in p.unmerged {
+        if covers(child, 2 * l) { late.push(2 * l) }
+    }
+    for d in below {
+        let named = match t.nodes[d] {
+            .Leaf { leaf } => leaf.parent_hash.clone(),
+            .Parent { parent } => parent.parent_hash.clone(),
+            .Blank => [],
+        }
+        let rest: Vec<u64> = []
+        for y in below {
+            if y != d { rest.push(y) }
+        }
+        rest.sort()
+        if named == want && rest == late { return true }
+    }
+    false
+}
+
+/// Checks a tree received from someone else: signatures, parent hashes and unmerged leaves.
+pub fn check(t: Tree, group_id: [u8]) fails { voice.codec.Refused } {
+    for (index, leaf) in members(t) { check_leaf(leaf, group_id, index)? }
+    for x in 0..t.nodes.len() {
+        if t.nodes[x] is .Parent { parent } {
+            for l in parent.unmerged {
+                if 2 * l >= t.nodes.len() || !covers(x, 2 * l) || is_blank(t, 2 * l) {
+                    fail voice.codec.refused("an unmerged leaf is not below its node")
+                }
+            }
+            if !vouched(t, parent, left(x), right(x)) && !vouched(t, parent, right(x), left(x)) {
+                fail voice.codec.refused("a parent hash is wrong")
+            }
+        }
+    }
+}

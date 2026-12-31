@@ -1,0 +1,71 @@
+/// Decodes length-prefixed packets to 16-bit sound, or encodes 32-bit floats to packets, for `tools/opus/run.sh`.
+namespace opus
+
+const LARGEST: u64 = 100_000_000
+const ROUNDS: u64 = 12
+
+priv struct Bad { why: str }
+
+pub fn main() needs { std.sys.Env, std.sys.Fs } fails { Bad, std.sys.IoError, opus.packet.Broken } {
+    let args = std.os.args()
+    if args.len() == 4 && args[0] == "encode" { return encode(args[1], args[2], args[3])? }
+    if args.len() == 3 && args[0] == "damage" { return damage(args[1], args[2])? }
+    if args.len() != 2 { fail Bad { why: "usage: compare PACKETS OUT, compare encode SOUND OUT RATE, or compare damage PACKETS SEED" } }
+    let all = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(args[0], LARGEST)?)
+    let d = opus.decoder.create()
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 4 <= all.len() {
+        let n = all[at].to_u64() | all[at + 1].to_u64() << 8 | all[at + 2].to_u64() << 16
+        at += 4
+        for x in opus.decoder.decode(mut d, all[at..at + n])? {
+            let v = std.num.clamp(std.f32.round(x * 32768.0).to_f64().to_i64(), -32768, 32767)
+            let u = (v & 0xFFFF).to_u64()
+            out.push((u & 255).to_u8())
+            out.push((u >> 8).to_u8())
+        }
+        at += n
+    }
+    std.sys.Fs.write_atomic(args[1], out)?
+}
+
+/// `from` holds 32-bit floats, left and right in turn.
+priv fn encode(from: str, to: str, rate: str) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let bits = rate.parse_i64() catch { _ => fail Bad { why: "the rate is not a number" } }
+    let all = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(from, LARGEST)?)
+    let e = opus.encoder.create(bits)
+    let out: Vec<u8> = []
+    let frame = opus.encoder.SIZE * 2
+    for f in 0..all.len() / 4 / frame {
+        let pcm: Vec<f32> = Vec.with_capacity(frame)
+        for i in f * frame..(f + 1) * frame {
+            pcm.push(std.f32.from_bits(all[4 * i].to_u32() | all[4 * i + 1].to_u32() << 8 | all[4 * i + 2].to_u32() << 16 | all[4 * i + 3].to_u32() << 24))
+        }
+        let p = opus.encoder.encode(mut e, pcm)
+        for k in 0..4 { out.push((p.len() >> 8 * k & 255).to_u8()) }
+        for b in p { out.push(b) }
+    }
+    std.sys.Fs.write_atomic(to, out)?
+}
+
+/// Decodes the packets again and again with some bytes changed or cut off. All that counts is that it comes back.
+priv fn damage(from: str, seed: str) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let r = seed.parse_u64() catch { _ => fail Bad { why: "the seed is not a number" } }
+    let all = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(from, LARGEST)?)
+    let d = opus.decoder.create()
+    for round in 0..ROUNDS {
+        let at: u64 = 0
+        while at + 4 <= all.len() {
+            let n = all[at].to_u64() | all[at + 1].to_u64() << 8 | all[at + 2].to_u64() << 16
+            let p = all.slice(at + 4, at + 4 + n)
+            at += 4 + n
+            for _ in 0..round % 4 {
+                r = opus.bands.random(r)
+                p[(r >> 8) % n] = (r >> 24).to_u8()
+            }
+            r = opus.bands.random(r)
+            if r >> 29 == 0 { p = p.slice(0, 1 + (r >> 8) % n) }
+            let _ = try opus.decoder.decode(mut d, p)
+        }
+    }
+}

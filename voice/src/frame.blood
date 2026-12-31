@@ -1,0 +1,67 @@
+/// End-to-end encryption of audio frames (DAVE 1.1, "Encoded Frame Transforms").
+namespace voice.frame
+
+const LABEL: str = "Discord Secure Frames v0"
+const KEY_LEN: u64 = 16
+const NONCE_LEN: u64 = 12
+/// Bytes of the authentication tag that are sent, of the 16 there are.
+const TAG_LEN: u64 = 8
+const FULL_TAG_LEN: u64 = 16
+/// Ends every encrypted frame.
+const MARKER: [u8; 2] = [0xFA, 0xFA]
+/// The size byte and the marker.
+const FOOTER_LEN: u64 = 3
+/// Frames sealed with one key before the ratchet moves on.
+const FRAMES_PER_KEY: u64 = 0x1000000
+
+/// One sender's keys in one epoch. `count` is the number of the next frame.
+pub struct Sender { secret: Vec<u8>, key: Vec<u8>, generation: u64, count: u64 }
+
+/// The keys a user sends with in a group.
+pub fn sender(g: voice.mls_group.Group, user: u64) -> Sender fails { voice.codec.Refused } {
+    let who = std.bytes.Bytes.new()
+    who.push_u64_le(user)
+    start(voice.mls_group.export(g, LABEL, who, KEY_LEN)?)?
+}
+
+fn start(base: [u8]) -> Sender fails { voice.codec.Refused } {
+    Sender { secret: base.to_vec(), key: voice.mls_crypto.derive_for(base, "key", 0, KEY_LEN)?, generation: 0, count: 0 }
+}
+
+/// The sender with its ratchet one step on.
+priv fn turned(s: Sender) -> Sender fails { voice.codec.Refused } {
+    let secret = voice.mls_crypto.derive_for(s.secret, "secret", s.generation, voice.mls_crypto.HASH_LEN)?
+    let generation = s.generation + 1
+    Sender { key: voice.mls_crypto.derive_for(secret, "key", generation, KEY_LEN)?, secret, generation, count: s.count }
+}
+
+priv fn push_uleb128(mut out: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 0x80 {
+        out.push_byte((0x80 | (rest & 0x7F)).to_u8())
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// Encrypts an Opus frame and moves the sender on, so that no nonce is used twice.
+pub fn seal(mut s: Sender, opus: [u8]) -> Vec<u8> fails { voice.codec.Refused } {
+    if s.count / FRAMES_PER_KEY != s.generation { s = turned(s)? }
+    // The frame carries 32 bits of the count; the generation keeps growing past them.
+    let short = s.count & 0xFFFFFFFF
+    s.count += 1
+    let nonce = std.bytes.Bytes.new()
+    nonce.push_u64_le(0)
+    nonce.push_u32_le(short.to_u32())
+    let sealed = std.bytes.Bytes.new()
+    let done = try std.crypto.aes_gcm_seal(s.key, nonce, [], opus, mut sealed)
+    if done.is_err() { fail voice.codec.refused("a frame cannot be encrypted") }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(sealed.view_of()[0..opus.len + TAG_LEN])
+    let before = out.len()
+    push_uleb128(mut out, short)
+    // Opus leaves nothing readable, so no ranges follow the nonce.
+    out.push_byte((TAG_LEN + (out.len() - before) + FOOTER_LEN).to_u8())
+    out.push_bytes(MARKER)
+    voice.codec.done(move out)
+}

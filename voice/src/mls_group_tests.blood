@@ -1,0 +1,170 @@
+/// Several members share a group while the test plays the voice gateway.
+namespace voice.mls_group_tests
+
+const GROUP: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 42]
+
+struct Gateway { key: voice.p256.KeyPair, sender: voice.mls_message.ExternalSender }
+
+priv fn signer(n: u8) -> voice.p256.KeyPair fails { voice.codec.Refused } {
+    voice.mls_crypto.key_pair(voice.mls_crypto.hash([n]))?
+}
+
+priv fn gateway() -> Gateway fails { voice.codec.Refused } {
+    let key = signer(200)?
+    let out = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut out, key.public)
+    out.push_u16_be(1)
+    voice.codec.push_vec(mut out, std.bytes.of_str("gateway"))
+    Gateway { key, sender: voice.mls_message.read_external_sender(out)? }
+}
+
+priv fn member(n: u8) -> voice.mls_group.Joiner needs { std.sys.Random } fails { voice.codec.Refused } {
+    voice.mls_group.prepare(signer(n)?, [0, 0, 0, 0, 0, 0, 0, n])?
+}
+
+priv fn propose(gw: Gateway, epoch: u64, change: voice.mls_message.Change) -> voice.mls_message.Proposal
+    fails { voice.codec.Refused } {
+    let r = voice.codec.reading(voice.mls_message.make_proposal(gw.key, GROUP, epoch, change))
+    let p = voice.mls_message.read_proposal(mut r, gw.sender, GROUP, epoch)?
+    voice.codec.finish(r)?
+    p
+}
+
+priv fn add(gw: Gateway, epoch: u64, j: voice.mls_group.Joiner) -> voice.mls_message.Proposal fails { voice.codec.Refused } {
+    propose(gw, epoch, .Add { package: j.package.clone() })?
+}
+
+/// Everyone must reach the same secrets and the same tree.
+priv fn agree(groups: Vec<voice.mls_group.Group>) -> bool fails { voice.codec.Refused } {
+    let want = voice.mls_group.export(groups[0], "x", [1], 16)?
+    let tree = voice.mls_tree.encode(groups[0].tree)
+    for g in groups {
+        if voice.mls_group.export(g, "x", [1], 16)? != want || voice.mls_tree.encode(g.tree) != tree { return false }
+        if voice.mls_group.authenticator(g) != voice.mls_group.authenticator(groups[0]) { return false }
+    }
+    true
+}
+
+/// One member commits, the others follow, and those added are welcomed.
+priv fn advance(
+    gw: Gateway, groups: Vec<voice.mls_group.Group>, by: u64, proposals: Vec<voice.mls_message.Proposal>,
+    joiners: Vec<voice.mls_group.Joiner>,
+) -> Vec<voice.mls_group.Group> needs { std.sys.Random } fails { voice.codec.Refused } {
+    let made = voice.mls_group.commit(groups[by], proposals)?
+    let out: Vec<voice.mls_group.Group> = []
+    for i in 0..groups.len() {
+        if i == by { out.push(made.next.clone()) } else { out.push(voice.mls_group.follow(groups[i], made.message, proposals)?) }
+    }
+    for j in joiners { out.push(voice.mls_group.join(j, made.welcome ?? [], GROUP, gw.sender)?) }
+    out
+}
+
+test "two_members_reach_the_same_secrets" {
+    provide { std.sys.Host } {
+        let gw = gateway()?
+        let a = member(1)?
+        let b = member(2)?
+        let groups = advance(gw, [voice.mls_group.create(a, GROUP, gw.sender)?], 0, [add(gw, 0, b)?], [b])?
+        assert groups.len() == 2
+        assert groups[1].epoch == 1
+        assert agree(groups)?
+    }
+}
+
+test "members_join_and_leave_in_any_order" {
+    provide { std.sys.Host } {
+        let gw = gateway()?
+        let first = member(1)?
+        let groups: Vec<voice.mls_group.Group> = [voice.mls_group.create(first, GROUP, gw.sender)?]
+        let epoch: u64 = 0
+        // Nine members, two at a time, each time committed by someone else.
+        for n in 0..4 {
+            let j = member((2 + 2 * n).to_u8())?
+            let k = member((3 + 2 * n).to_u8())?
+            groups = advance(gw, groups, n % groups.len(), [add(gw, epoch, j)?, add(gw, epoch, k)?], [j, k])?
+            epoch += 1
+            assert agree(groups)?
+        }
+        // Members 3, 0 and 5 leave one by one; then one leaves while another joins.
+        let leaving: Vec<u64> = [3, 0, 5]
+        for gone in leaving {
+            let index = groups[gone].me
+            let stay: Vec<voice.mls_group.Group> = []
+            for g in groups { if g.me != index { stay.push(g.clone()) } }
+            groups = advance(gw, stay, (gone + 1) % stay.len(), [propose(gw, epoch, .Remove { index })?], [])?
+            epoch += 1
+            assert agree(groups)?
+        }
+        let index = groups[2].me
+        let stay: Vec<voice.mls_group.Group> = []
+        for g in groups { if g.me != index { stay.push(g.clone()) } }
+        let late = member(60)?
+        groups = advance(gw, stay, 1, [add(gw, epoch, late)?, propose(gw, epoch, .Remove { index })?], [late])?
+        epoch += 1
+        assert agree(groups)?
+        let another = member(61)?
+        groups = advance(gw, groups, groups.len() - 1, [add(gw, epoch, another)?], [another])?
+        assert agree(groups)?
+        assert groups.len() == 7
+    }
+}
+
+test "a_removed_member_cannot_follow" {
+    provide { std.sys.Host } {
+        let gw = gateway()?
+        let a = member(1)?
+        let b = member(2)?
+        let c = member(3)?
+        let groups = advance(gw, [voice.mls_group.create(a, GROUP, gw.sender)?], 0, [add(gw, 0, b)?, add(gw, 0, c)?], [b, c])?
+        let out = propose(gw, 1, .Remove { index: 2 })?
+        let made = voice.mls_group.commit(groups[0], [out.clone()])?
+        assert made.welcome.is_none()
+        assert (try voice.mls_group.follow(groups[2], made.message, [out.clone()])).is_err()
+        assert voice.mls_group.follow(groups[1], made.message, [out.clone()])?.epoch == 2
+        // The one who leaves cannot commit it either.
+        assert (try voice.mls_group.commit(groups[2], [out])).is_err()
+    }
+}
+
+test "changed_or_misplaced_messages_are_refused" {
+    provide { std.sys.Host } {
+        let gw = gateway()?
+        let a = member(1)?
+        let b = member(2)?
+        let c = member(3)?
+        let groups = advance(gw, [voice.mls_group.create(a, GROUP, gw.sender)?], 0, [add(gw, 0, b)?], [b.clone()])?
+        let p = add(gw, 1, c)?
+        let made = voice.mls_group.commit(groups[0], [p.clone()])?
+        // Every byte matters: flip a sample of them.
+        for i in 0..made.message.len() {
+            if i % 7 != 0 { continue }
+            let bad = made.message.clone()
+            bad[i] = bad[i] ^ 1
+            assert (try voice.mls_group.follow(groups[1], bad, [p.clone()])).is_err()
+        }
+        let greeting = made.welcome ?? []
+        for i in 0..greeting.len() {
+            if i % 41 != 0 { continue }
+            let bad = greeting.clone()
+            bad[i] = bad[i] ^ 1
+            assert (try voice.mls_group.join(c, bad, GROUP, gw.sender)).is_err()
+        }
+        assert (try voice.mls_group.follow(groups[1], made.message, [])).is_err()
+        assert (try voice.mls_group.join(c, greeting, [9], gw.sender)).is_err()
+        assert (try voice.mls_group.join(b, greeting, GROUP, gw.sender)).is_err()
+        // A user cannot be in the group twice.
+        assert (try voice.mls_group.commit(groups[0], [add(gw, 1, member(2)?)?])).is_err()
+    }
+}
+
+test "only_the_gateway_may_propose" {
+    provide { std.sys.Host } {
+        let gw = gateway()?
+        let forged = voice.mls_message.make_proposal(signer(9)?, GROUP, 0, .Remove { index: 0 })
+        let r = voice.codec.reading(forged)
+        assert (try voice.mls_message.read_proposal(mut r, gw.sender, GROUP, 0)).is_err()
+        let old = voice.mls_message.make_proposal(gw.key, GROUP, 4, .Remove { index: 0 })
+        let again = voice.codec.reading(old)
+        assert (try voice.mls_message.read_proposal(mut again, gw.sender, GROUP, 5)).is_err()
+    }
+}

@@ -1,0 +1,108 @@
+/// Generated cover art: a two-tone sleeve with one of four drawn motifs, chosen by number.
+namespace serumui.components
+
+
+priv const COVER_KINDS: u64 = 4
+priv const COVER_HUES: u64 = 8
+
+priv fn cover_hues(i: u64) -> (u32, u32) {
+    match i % COVER_HUES {
+        0 => (0x8f1722u32, 0x2b0a12u32)
+        1 => (0x31407eu32, 0x120f2bu32)
+        2 => (0xc2553au32, 0x4a1626u32)
+        3 => (0x1f6b63u32, 0x0b2028u32)
+        4 => (0xb98a3cu32, 0x3d2413u32)
+        5 => (0x6d3f8fu32, 0x1d1233u32)
+        6 => (0x9a9389u32, 0x39363au32)
+        _ => (0xd34a6bu32, 0x3a1030u32)
+    }
+}
+
+/// The colour a cover is known by, mixed into the surface around it.
+pub fn cover_tone(i: u64, p: serumui.Palette) -> ui.Color {
+    let (top, _) = cover_hues(i)
+    let tone = ui.Color.from_rgb(top, 1.0)
+    // On glass there is no surface colour to mix with: a dark, slightly see-through tone instead.
+    if p.raised.a < 1.0 { return ui.Color.mix_srgb(tone, p.bg, 0.42).with_alpha(0.8) }
+    ui.Color.mix_srgb(tone, p.raised, 0.45)
+}
+
+priv fn ink_line(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+}
+
+priv fn ink_at(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+priv fn cover_motif(mut c: ui.canvas.Ctx, i: u64, w: f32, h: f32) {
+    // Opaque inks: a curve is drawn in pieces, and see-through ones would show their joints.
+    let (base, _) = cover_hues(i)
+    let cream = ui.Color.from_rgb(0xfff1e2u32, 1.0)
+    let pale = ui.Color.mix_srgb(ui.Color.from_rgb(base, 1.0), cream, 0.86)
+    let soft = ui.Color.mix_srgb(ui.Color.from_rgb(base, 1.0), cream, 0.3)
+    let m = std.num.min(w, h)
+    let shift = (i % 3).to_f32() * 0.12
+    match (i * 3 + i / COVER_KINDS) % COVER_KINDS {
+        0 => {
+            // A record, half out of its sleeve.
+            let mid = ink_at(w * (0.5 + shift), h * 0.52)
+            for r in 1..=5u64 { c.arc(mid, m * 0.075 * r.to_f32(), 0.0, std.f32.TAU, ink_line(m * 0.018, if r == 2 { pale } else { soft })) }
+        }
+        1 => {
+            // A pulse.
+            for k in 0..9u64 {
+                let x = w * 0.5 + m * 0.085 * (k.to_f32() - 4.0)
+                let tall = m * (0.07 + 0.05 * ((k * (i + 3) + i) % 6).to_f32())
+                c.line(ink_at(x, h * 0.5 - tall), ink_at(x, h * 0.5 + tall), ink_line(m * 0.035, if k % 3 == 1 { pale } else { soft }))
+            }
+        }
+        2 => {
+            // A low sun over water.
+            let mid = ink_at(w * (0.4 + shift), h * 0.44)
+            for r in 0..8u64 { c.arc(mid, m * (0.012 + 0.024 * r.to_f32()), 0.0, std.f32.TAU, ink_line(m * 0.03, pale)) }
+            for k in 0..4u64 {
+                let y = h * (0.7 + 0.075 * k.to_f32())
+                let inset = w * 0.05 * ((k * 2 + i) % 4).to_f32()
+                c.line(ink_at(w * 0.12 + inset, y), ink_at(w * 0.88 - inset, y), ink_line(m * 0.014, soft))
+            }
+        }
+        _ => {
+            // Ribbons.
+            for k in 0..6u64 {
+                let d = h * 0.09 * k.to_f32()
+                c.cubic_bezier(
+                    ink_at(0.0, h * (0.2 + shift) + d), ink_at(w * 0.35, h * 0.02 + d), ink_at(w * 0.6, h * 0.72 + d), ink_at(w, h * 0.3 + d)
+                    ink_line(m * 0.02, if k == 2 { pale } else { soft })
+                )
+            }
+        }
+    }
+}
+
+/// The picture `image`, a square, filling `w` by `h` points, at least as wide as tall; cover number `i` as long as there is none.
+pub fn cover_picture<Msg>(mut v: ui.View<Msg>, key: str, image: ui.ImageId, i: u64, w: f32, h: f32, radius: f32) {
+    if image.is_none() {
+        cover_art(mut v, key, i, w, h, radius)
+        return
+    }
+    // Taller than its row and centred in it, a picture goes off evenly above and below.
+    let side = std.num.max(w, h)
+    let st = v.style(ui.Style { radius, clip_children: true, fade_enter: true })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, style: st }) { mut v =>
+        v.decorative()
+        v.image("picture", ui.Size { w: side, h: side }, image)
+    }
+}
+
+/// Cover number `i`, `w` by `h` points.
+pub fn cover_art<Msg>(mut v: ui.View<Msg>, key: str, i: u64, w: f32, h: f32, radius: f32) {
+    let (from, to) = cover_hues(i)
+    let st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(from, 1.0), to: ui.Color.from_rgb(to, 1.0), vertical: true })
+        radius
+        clip_children: true
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.decorative()
+        v.canvas_static("motif", ui.Size { w, h }) { mut c => cover_motif(mut c, i, w, h) }
+    }
+}

@@ -1,0 +1,78 @@
+namespace lavalink.sources_tests
+
+pub fn settings() -> lavalink.sources.Settings {
+    lavalink.sources.Settings { youtube: true, spotify: false, local: false, yt_dlp: ["yt-dlp"] }
+}
+
+const VIDEO: str = "{\"id\":\"dQw4w9WgXcQ\",\"title\":\"Ropes\",\"channel\":\"Dirty Palm - Topic\",\"duration\":188}"
+const OTHER: str = "{\"id\":\"AAAAAAAAAAA\",\"title\":\"Ropes (Live)\",\"channel\":\"Somebody\",\"duration\":300}"
+
+/// Answers like yt-dlp, by what stands last on its command line.
+layer Tool: spotdl.runner.Runner {
+    fn run(_program: str, args: Vec<str>, _extra_env: Vec<str>) -> std.sys.Output fails { std.sys.IoError } {
+        let text = match args[args.len() - 1] {
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ" => VIDEO,
+            "https://www.youtube.com/playlist?list=1" => "{\"title\":\"Mix\",\"entries\":[$OTHER,$VIDEO]}",
+            "ytsearch10:\"GB2LD2110301\"" | "ytsearch10:Dirty Palm - Ropes" => "{\"entries\":[$OTHER,$VIDEO]}",
+            "ytsearch10:\"US0000000000\"" => "{\"entries\":[$OTHER]}",
+            "ytsearch10:none" | "ytsearch10:Nobody - Nothing" => "{\"entries\":[]}",
+            _ => "",
+        }
+        let good: std.sys.Exit = .Code { code: if text.is_empty() { 1 } else { 0 } }
+        std.sys.Output { status: good, stdout: text.clone(), stderr: "WARNING: x\nERROR: Video unavailable\n" }
+    }
+}
+
+priv fn load(identifier: str) -> str needs { std.sys.Fs } {
+    provide { Tool, spotdl.spotify.Catalog.Missing } {
+        lavalink.sources.to_json(lavalink.sources.load(identifier, settings())).encode()
+    }
+}
+
+test "youtube_is_searched_and_opened" {
+    provide { std.sys.MemFs } {
+        let one = load("dQw4w9WgXcQ")
+        assert one.starts_with("{\"loadType\":\"track\"") && one.contains("\"length\":188000") && one.contains("\"sourceName\":\"youtube\"")
+        let list = load("https://www.youtube.com/playlist?list=1")
+        assert list.contains("\"loadType\":\"playlist\"") && list.contains("\"name\":\"Mix\",\"selectedTrack\":-1")
+        assert load("ytsearch:Dirty Palm - Ropes").contains("\"loadType\":\"search\"")
+        assert load("ytsearch:none").contains("\"loadType\":\"empty\"")
+        assert load("https://youtu.be/gone").contains("ERROR: Video unavailable")
+        assert load("https://open.spotify.com/track/abc").contains("SPOTIFY_CLIENT_ID")
+        assert load("C:/secret.ogg").contains("\"loadType\":\"empty\"")
+    }
+}
+
+priv fn song(title: str, author: str, isrc: Option<str>) -> lavalink.track.Track {
+    lavalink.track.Track {
+        title: title.clone(), author: author.clone(), length: 188_999, identifier: "t1", is_stream: false, uri: .None, artwork_url: .None,
+        isrc: isrc.clone(), source: "spotify", extra: [], position: 0, user_data: lavalink.fields.empty(),
+    }
+}
+
+priv fn opened(t: lavalink.track.Track) -> str {
+    provide { Tool } {
+        try {
+            match lavalink.sources.open(t, settings())? {
+                .Program { line } => line[line.len() - 1].clone(),
+                .File { path } => path.clone(),
+            }
+        } catch { lavalink.sources.Trouble { why } => why.clone() }
+    }
+}
+
+test "spotify_songs_play_from_the_same_recording" {
+    let want = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert opened(song("Ropes", "Dirty Palm", .Some("GB2LD2110301"))) == want
+    // The code leads only to a recording of another length, so names decide.
+    assert opened(song("Ropes", "Dirty Palm", .Some("US0000000000"))) == want
+    assert opened(song("Ropes", "Dirty Palm", .None)) == want
+    assert opened(song("Nothing", "Nobody", .None)).contains("no recording")
+}
+
+test "tracks_of_other_sources_are_refused" {
+    let t = song("a", "b", .None)
+    assert opened(lavalink.track.Track { source: "local", identifier: "C:/secret.ogg", ..t.clone() }).contains("not available")
+    assert opened(lavalink.track.Track { source: "youtube", identifier: "--exec", ..t.clone() }).contains("not available")
+    assert opened(lavalink.track.Track { source: "http", ..t.clone() }).contains("not available")
+}

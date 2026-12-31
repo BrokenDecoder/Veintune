@@ -1,0 +1,155 @@
+/// Opus packets to sound (RFC 6716). Always gives left and right in turn at 48 kHz, between -1 and 1.
+///
+/// Every packet is expected to arrive: a frame marked as missing is bridged simply, not the way libopus does it.
+namespace opus.decoder
+
+const MS_5: u64 = 240
+const MS_2_5: u64 = 120
+const MS_20: u64 = 960
+/// The first band of the music half when speech has the low ones.
+const SHARED_FROM: u64 = 17
+
+pub struct Decoder {
+    priv music: opus.celt_decoder.Decoder
+    priv speech: opus.speech.Decoder
+    priv before: Option<opus.packet.Mode>
+    /// The last packet ended with a piece of music that leads over to the next kind.
+    priv led_over: bool
+    /// The music half as that piece left it.
+    priv after: Option<opus.celt_decoder.Decoder>
+}
+
+pub fn create() -> Decoder {
+    Decoder { music: opus.celt_decoder.create(), speech: opus.speech.create(), before: .None, led_over: false, after: .None }
+}
+
+/// Decodes one packet.
+pub fn decode(mut d: Decoder, packet: [u8]) -> Vec<f32> fails { opus.packet.Broken } {
+    let p = opus.packet.parse(packet)?
+    let out: Vec<f32> = Vec.with_capacity(2 * p.head.size * p.frames.len())
+    for f in p.frames {
+        let pcm = if f.len() <= 1 { bridge(mut d, p.head.size) } else { frame(mut d, p.head, f) }
+        for x in pcm { out.push(x) }
+    }
+    out
+}
+
+/// A piece between two kinds of coding, 5 ms long.
+priv struct Bridge { pcm: Vec<f32>, at_start: bool }
+
+priv fn log2_size(size: u64) -> u64 {
+    match size { 120 => 0, 240 => 1, 480 => 2, _ => 3 }
+}
+
+/// Sound for a frame that is not there.
+priv fn bridge(mut d: Decoder, size: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let left = size
+    let music = d.led_over || d.before == .Some(.Music)
+    while left > 0 {
+        let n = std.num.min(left, MS_20)
+        let pcm = if music { opus.celt_decoder.conceal(mut d.music, 0, 21, log2_size(n)) } else { Vec.filled(2 * n, 0.0) }
+        for x in pcm { out.push(x) }
+        left -= n
+    }
+    out
+}
+
+priv fn frame(mut d: Decoder, h: opus.packet.Head, data: Vec<u8>) -> Vec<f32> {
+    let c = opus.range.reader(data)
+    let was = d.before
+    let was_music = was == .Some(.Music)
+    let is_music = h.mode == .Music
+    let turns = match was {
+        .None => false,
+        .Some(m) => is_music && m != .Music && !d.led_over || !is_music && m == .Music,
+    }
+    let old: Vec<f32> = if turns && is_music { bridge(mut d, std.num.min(MS_5, h.size)) } else { [] }
+    let spoken: Vec<i64> = []
+    if !is_music {
+        if was_music { d.speech = opus.speech.create() }
+        spoken = opus.speech.decode(mut d.speech, mut c, h.channels, h.khz, h.size / 48)
+    }
+    let extra: Option<Bridge> = if is_music { .None } else { lead(mut d, mut c, h, data) }
+    if turns && !is_music && extra.is_none() { old = bridge(mut d, std.num.min(MS_5, h.size)) }
+    let out = tones(mut d, mut c, h, extra)
+    for i in 0..spoken.len() { out[i] = out[i] + spoken[i].to_f64().to_f32() / 32768.0 }
+    let kept = false
+    match extra {
+        .None => { if old.len() > 0 { turn(mut out, old, h.size) } },
+        .Some(e) => {
+            if e.at_start {
+                if was != .Some(.Speech) || d.led_over { turn(mut out, e.pcm, h.size) }
+            } else {
+                fade(mut out, 2 * (h.size - MS_2_5), e.pcm, true)
+                kept = true
+            }
+        },
+    }
+    if kept { if d.after.take() is .Some(fresh) { d.music = fresh } }
+    d.before = .Some(h.mode)
+    d.led_over = kept
+    out
+}
+
+/// Reads the 5 ms of music that some speech packets carry to lead over from or to another kind.
+priv fn lead(mut d: Decoder, mut c: opus.range.Coder, h: opus.packet.Head, data: Vec<u8>) -> Option<Bridge> {
+    let both = h.mode == .Both
+    let len = data.len()
+    if opus.range.tell(c) + 17 + (if both { 20 } else { 0 }) > 8 * len.to_i64() { return .None }
+    if both && !opus.range.bit(mut c, false, 12) { return .None }
+    let at_start = opus.range.bit(mut c, false, 1)
+    let used = ((opus.range.tell(c) + 7) >> 3).to_u64()
+    let size = if both { opus.range.uint(mut c, 0, 256) + 2 } else { len - used }
+    if size > len || (len - size).to_i64() * 8 < opus.range.tell(c) { return .None }
+    c.storage -= size
+    let own = opus.range.reader(data[len - size..len])
+    let span = opus.celt_decoder.Span { start: 0, end: h.end, channels: h.channels, lm: 1 }
+    if at_start { return .Some(Bridge { pcm: opus.celt_decoder.decode(mut d.music, mut own, span), at_start }) }
+    // The piece at the end starts afresh, but the frame's own music must be decoded first.
+    let fresh = opus.celt_decoder.create()
+    let pcm = opus.celt_decoder.decode(mut fresh, mut own, span)
+    d.after = .Some(fresh)
+    .Some(Bridge { pcm, at_start })
+}
+
+/// The music half of a frame.
+priv fn tones(mut d: Decoder, mut c: opus.range.Coder, h: opus.packet.Head, extra: Option<Bridge>) -> Vec<f32> {
+    let starts = match extra { .Some(e) => e.at_start, .None => false }
+    if h.mode == .Speech {
+        let out: Vec<f32> = Vec.filled(2 * h.size, 0.0)
+        if d.before == .Some(.Both) && !(starts && d.led_over) {
+            // Lets the music half of the frame before die out.
+            let silence: [u8; 2] = [0xFF, 0xFF]
+            let quiet = opus.range.reader(silence)
+            let tail = opus.celt_decoder.decode(mut d.music, mut quiet, opus.celt_decoder.Span { start: 0, end: h.end, channels: h.channels, lm: 0 })
+            for i in 0..tail.len() { out[i] = tail[i] }
+        }
+        return out
+    }
+    let other = match d.before { .None => false, .Some(m) => m != h.mode }
+    if other && !d.led_over { opus.celt_decoder.reset(mut d.music) }
+    let start = if h.mode == .Both { SHARED_FROM } else { 0 }
+    opus.celt_decoder.decode(mut d.music, mut c, opus.celt_decoder.Span { start, end: h.end, channels: h.channels, lm: log2_size(h.size) })
+}
+
+/// Starts with `old` and passes over to `out` within 5 ms.
+priv fn turn(mut out: Vec<f32>, old: Vec<f32>, size: u64) {
+    if size < MS_5 {
+        fade(mut out, 0, old, false)
+        return
+    }
+    for i in 0..2 * MS_2_5 { out[i] = old[i] }
+    fade(mut out, 2 * MS_2_5, old.slice(2 * MS_2_5, old.len()), false)
+}
+
+/// Mixes 2.5 ms at `at`: from `out` to the second half of `other`, or from `other` to `out`.
+priv fn fade(mut out: Vec<f32>, at: u64, other: Vec<f32>, to_other: bool) {
+    let from = if to_other { 2 * MS_2_5 } else { 0 }
+    for i in 0..2 * MS_2_5 {
+        let w = opus.celt_tables.WINDOW[i / 2]
+        let up = w * w
+        let (a, b) = if to_other { (out[at + i], other[from + i]) } else { (other[i], out[at + i]) }
+        out[at + i] = up * b + (1.0 - up) * a
+    }
+}

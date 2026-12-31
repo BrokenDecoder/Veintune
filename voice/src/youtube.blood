@@ -1,0 +1,94 @@
+/// Finding and streaming YouTube audio with yt-dlp: the command lines, and reading what it prints.
+///
+/// `tool` is how yt-dlp is started, such as `["yt-dlp"]` or `["yt-dlp", "--js-runtimes", "node"]`.
+namespace voice.youtube
+
+/// Opus as YouTube has it, best first: 256 kbit/s (Premium), then 160, 70 and 50.
+const FORMATS: str = "774/251/250/249/bestaudio[acodec=opus]"
+const ID_LENGTH: u64 = 11
+const WATCH: str = "https://www.youtube.com/watch?v="
+
+/// A video, as listings show it.
+pub struct Video { pub id: str, pub title: str, pub author: str, pub length_ms: u64, pub is_live: bool, pub views: u64 }
+
+/// What an address or a search led to.
+pub struct Page { pub title: Option<str>, pub videos: Vec<Video> }
+
+priv fn line(tool: Vec<str>, options: Vec<str>, target: str) -> Vec<str> {
+    let out = tool.clone()
+    out.push("--ignore-config")
+    out.push("--no-warnings")
+    out.append_cloned(options)
+    // Whatever follows is never read as an option.
+    out.push("--")
+    out.push(target.clone())
+    out
+}
+
+/// Whether `id` has the form of a video id.
+pub fn is_id(id: str) -> bool {
+    if id.len() != ID_LENGTH { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+/// Where to watch video `id`.
+pub fn watch_url(id: str) -> str { "$WATCH$id" }
+
+/// Whether `url` belongs to YouTube.
+pub fn is_url(url: str) -> bool {
+    let rest = std.text.strip_prefix(url, "https://") ?? (std.text.strip_prefix(url, "http://") ?? "")
+    for host in ["www.youtube.com/", "youtube.com/", "m.youtube.com/", "music.youtube.com/", "youtu.be/"] {
+        if rest.starts_with(host) { return true }
+    }
+    false
+}
+
+/// The command that lists the first `count` results for `words`.
+pub fn search_line(tool: Vec<str>, words: str, count: u64) -> Vec<str> { page_line(tool, "ytsearch$count:$words") }
+
+/// The command that describes the video or playlist at `url`.
+pub fn page_line(tool: Vec<str>, url: str) -> Vec<str> {
+    line(tool, ["--quiet", "--flat-playlist", "--dump-single-json"], url)
+}
+
+/// The command that writes the best Opus stream of video `id` to its output, untouched.
+pub fn stream_line(tool: Vec<str>, id: str) -> Vec<str> {
+    line(tool, ["--quiet", "--no-playlist", "--format", FORMATS, "--output", "-"], watch_url(id))
+}
+
+priv fn text(v: std.json.Value, name: str) -> Option<str> {
+    let .Some(x) = v.get_view(name) else { return .None }
+    x.as_str()
+}
+
+priv fn video(v: std.json.Value) -> Option<Video> {
+    let id = text(v, "id") ?? ""
+    if !is_id(id) { return .None }
+    let seconds = if v.get_view("duration") is .Some(d) { d.as_f64() ?? 0.0 } else { 0.0 }
+    let known = seconds > 0.0 && seconds < 10_000_000.0
+    let channel = text(v, "channel")
+    .Some(Video {
+        id, title: text(v, "title") ?? "", author: if channel is .Some(c) { c.clone() } else { text(v, "uploader") ?? "" },
+        length_ms: if known { (seconds * 1000.0).to_u64() } else { 0 },
+        is_live: (text(v, "live_status") ?? "") == "is_live",
+        views: if v.get_view("view_count") is .Some(n) { n.as_u64() ?? 0 } else { 0 },
+    })
+}
+
+/// Reads what `search_line` and `page_line` print. Entries that are no videos are left out.
+pub fn read_page(printed: str) -> Page fails { std.json.Bad } {
+    let v = std.json.Value.parse(printed)?
+    let videos: Vec<Video> = []
+    let .Some(entries) = v.get_view("entries") else {
+        if video(v) is .Some(one) { videos.push(one.clone()) }
+        return Page { title: .None, videos }
+    }
+    for i in 0..entries.len() {
+        if entries.at_view(i) is .Some(e) && video(e) is .Some(one) { videos.push(one.clone()) }
+    }
+    Page { title: .Some(text(v, "title") ?? ""), videos }
+}

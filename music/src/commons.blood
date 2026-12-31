@@ -1,0 +1,88 @@
+/// Sound on Wikimedia Commons, all of it freely licensed or in the public domain.
+namespace music.commons
+
+const API: str = "https://commons.wikimedia.org/w/api.php?action=query&format=json&formatversion=2"
+const WHOSE: str = "Wikimedia Commons"
+
+/// `text` without the marks of a web page.
+fn bare(text: str) -> str {
+    let out = ""
+    let is_mark = false
+    let from: u64 = 0
+    // Both signs are single bytes, and so are never inside another letter.
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 60 && !is_mark {
+            out = "$out${text[from..i]}"
+            is_mark = true
+        } else if b == 62 && is_mark {
+            is_mark = false
+            from = i + 1
+        }
+    }
+    if !is_mark { out = "$out${text[from..text.len()]}" }
+    for (sign, means) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#039;", "'"), ("&#39;", "'"), ("&amp;", "&")] { out = out.replace(sign, means) }
+    std.text.join([w.clone() for w in out.replace("\n", " ").split(" ") if !w.is_empty()], " ")
+}
+
+priv fn note(info: std.json.Value, key: str) -> str {
+    let .Some(all) = info.get_view("extmetadata") else { return "" }
+    if all.get_view(key) is .Some(n) { bare(music.word(n, "value")) } else { "" }
+}
+
+/// The address without what only counts visits.
+priv fn clean(url: str) -> str { url.split("?")[0].clone() }
+
+/// The file itself where it can be played, or else the MP3 that Commons made from it.
+fn choose(info: std.json.Value) -> Option<(str, str)> {
+    let url = clean(music.word(info, "url"))
+    let kind = music.tags.ending(url)
+    if music.among(["mp3", "flac", "opus", "wav"], kind) { return .Some((url, kind)) }
+    let .Some(made) = info.get_view("derivatives") else { return .None }
+    for i in 0..made.len() {
+        let .Some(d) = made.at_view(i) else { break }
+        let src = clean(music.word(d, "src"))
+        if music.tags.ending(src) == "mp3" { return .Some((src, "mp3")) }
+    }
+    .None
+}
+
+/// `File:A tune.ogg` as `A tune`.
+priv fn from_title(title: str) -> str {
+    let t = if title.starts_with("File:") { title[5..title.len()].clone() } else { title.clone() }
+    let end = music.tags.ending(t).len()
+    if end == 0 { t } else { t[0..t.len() - end - 1].clone() }
+}
+
+fn read(answer: std.json.Value) -> Vec<music.Song> fails { music.Trouble } {
+    if answer.get_view("error") is .Some(e) {
+        if music.word(e, "code").contains("busy") { fail music.trouble("the search of $WHOSE is overloaded now; try again later") }
+        fail music.trouble("$WHOSE cannot search for this")
+    }
+    let .Some(q) = answer.get_view("query") else { return [] }
+    let .Some(pages) = q.get_view("pages") else { return [] }
+    let ranked: Vec<(u64, u64)> = []
+    let songs: Vec<music.Song> = []
+    for i in 0..pages.len() {
+        let .Some(p) = pages.at_view(i) else { break }
+        let .Some(infos) = p.get_view("videoinfo") else { continue }
+        let .Some(info) = infos.at_view(0) else { continue }
+        let .Some((url, kind)) = choose(info) else { continue }
+        let rank = if p.get_view("index") is .Some(n) { (n.as_f64() ?? 0.0).to_u64() } else { i }
+        ranked.push((rank, songs.len()))
+        songs.push(music.Song {
+            title: from_title(music.word(p, "title")), author: note(info, "Artist"), length_ms: music.seconds(info, "duration"), url, kind,
+        })
+    }
+    // The pages come in no useful order; their number tells how well they fit.
+    ranked.sort()
+    [songs[r.1].clone() for r in ranked]
+}
+
+pub fn search(words: str, count: u64) -> Vec<music.Song> needs { http.Client } fails { music.Trouble } {
+    let asked = music.archive.plain(words)
+    if asked.is_empty() { return [] }
+    let what = music.escaped("filetype:audio $asked")
+    let info = "prop=videoinfo&viprop=url%7Csize%7Cmime%7Cextmetadata%7Cderivatives&viextmetadatafilter=Artist"
+    read(music.ask("$API&generator=search&gsrnamespace=6&gsrsearch=$what&gsrlimit=$count&$info", WHOSE)?)?
+}

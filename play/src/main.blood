@@ -1,0 +1,104 @@
+/// `play [--local] PLACE.json FILE` or `play [--local] PLACE.json -- PROGRAM ARGS...`:
+/// joins one voice channel, plays one track and leaves.
+///
+/// PLACE.json holds what a bot gets from Discord when it joins a channel: `guild_id`, `channel_id`,
+/// `user_id`, `session_id`, `token` and `endpoint`.
+namespace play
+
+const MAX_PLACE: u64 = 65_536
+const TRACK: u64 = 1
+
+priv struct Bad { why: str }
+
+priv fn word(v: std.json.Value, name: str) -> str fails { Bad } {
+    let found: Option<str> = if v.get_view(name) is .Some(x) { x.as_str() } else { .None }
+    let .Some(s) = found else { fail Bad { why: "the place has no text '$name'" } }
+    s
+}
+
+priv fn number(v: std.json.Value, name: str) -> u64 fails { Bad } {
+    std.num.parse_u64(word(v, name)?) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Bad { why: "'$name' is not an id" },
+        _ => ?,
+    }
+}
+
+priv fn place(path: str) -> voice.gateway.Place needs { std.sys.Fs } fails { Bad } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_PLACE) catch { e => fail Bad { why: "$e" } }
+    let v = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => fail Bad { why: "$path is not JSON" } }
+    voice.gateway.Place {
+        guild: number(v, "guild_id")?, channel: number(v, "channel_id")?, user: number(v, "user_id")?,
+        session_id: word(v, "session_id")?, token: word(v, "token")?, endpoint: word(v, "endpoint")?,
+    }
+}
+
+/// Prints what happens; answers with the exit code once the track is over or the call is.
+priv fn follow(inbox: std.sync.Channel<voice.call.Message>) -> u8 needs { std.sys.Stdio } {
+    let last = ""
+    loop {
+        let m = inbox.recv() catch { std.sync.ChannelClosed { .. } => return 1 }
+        match m.report {
+            .State { position_ms, connected, ping_ms, .. } => {
+                let line = "connected=$connected ping=${ping_ms}ms at ${position_ms / 1000}s"
+                if line != last { std.sys.Stdio.eprintln(line) }
+                last = line
+            },
+            .Note { why } => std.sys.Stdio.eprintln("note: $why"),
+            .Stuck { .. } => std.sys.Stdio.eprintln("no sound arrives"),
+            .Finished { .. } => {
+                std.sys.Stdio.eprintln("finished")
+                return 0
+            },
+            .Failed { why, .. } => {
+                std.sys.Stdio.eprintln("failed: $why")
+                return 1
+            },
+            .Closed { code, reason, .. } => {
+                std.sys.Stdio.eprintln("closed: $code $reason")
+                return 1
+            },
+        }
+    }
+}
+
+priv fn play(move at: voice.gateway.Place, move source: voice.source.Source, local: bool) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Fs, std.sys.Stdio, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.unbounded<voice.call.Job>()
+    let inbox = std.sync.Channel.unbounded<voice.call.Message>()
+    let desk = voice.call.hire(jobs, 1)
+    let code: u8 = 0
+    scope {
+        let job = fork { voice.call.work(jobs, inbox, local) }
+        let _ = desk.send(.Join { place: at })
+        let _ = desk.send(.Play { track: voice.call.Track { id: TRACK, source, start_ms: 0, end_ms: .None, paused: false } })
+        code = follow(inbox)
+        // The last silent packets still have to go out.
+        std.tasks.sleep(std.time.millis(200)) ?? ()
+        let _ = desk.send(.Leave)
+        std.tasks.Task.join_ok(move job)
+    }
+    std.sync.Sink.release(move desk)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.close_drain(move jobs) { move job => voice.call.turn_down(move job) }
+    code
+}
+
+/// Exit code 0 means that the track was played to its end.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let args = std.os.args()
+        let local = args.len() > 0 && args[0] == "--local"
+        if local { args = args.slice(1, args.len()) }
+        if args.len() < 2 || (args[1] == "--" && args.len() == 2) {
+            std.sys.Stdio.eprintln("usage: play PLACE.json FILE | play PLACE.json -- PROGRAM ARGS...")
+            return 2
+        }
+        let source: voice.source.Source = if args[1] == "--" { .Program(args.slice(2, args.len())) } else { .File(args[1].clone()) }
+        let at = place(args[0]) catch {
+            Bad { why } => {
+                std.sys.Stdio.eprintln("play: $why")
+                return 2
+            },
+        }
+        play(move at, move source, local)
+    }
+}

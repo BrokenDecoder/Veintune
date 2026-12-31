@@ -1,0 +1,107 @@
+/// Hybrid public key encryption (RFC 9180): base mode, one message, with P-256, HKDF-SHA256 and
+/// AES-128-GCM. That is all MLS cipher suite 2 asks for.
+namespace voice.hpke
+
+const VERSION: str = "HPKE-v1"
+/// Names the key exchange: "KEM" and its number, 0x0010.
+const KEM_SUITE: [u8; 5] = [0x4B, 0x45, 0x4D, 0x00, 0x10]
+/// Names the whole suite: "HPKE" and the numbers of its three parts.
+const SUITE: [u8; 10] = [0x48, 0x50, 0x4B, 0x45, 0x00, 0x10, 0x00, 0x01, 0x00, 0x01]
+const KEY_LEN: u64 = 16
+const NONCE_LEN: u64 = 12
+
+/// Why a message could not be sealed or opened.
+@derive(Copy)
+pub enum HpkeError {
+    /// The other side's public key is not a point on the curve.
+    BadPoint
+    /// The message was not sealed for this key, or was changed.
+    BadMessage
+    /// Nothing can be derived: a length limit was passed.
+    Limit
+}
+
+/// An encrypted message and the one-time public key it was made with.
+pub struct Sealed { enc: Vec<u8>, ciphertext: Vec<u8> }
+
+priv fn extract(suite: [u8], salt: [u8], label: str, ikm: [u8]) -> [u8; 32] {
+    let data = std.bytes.Bytes.new()
+    data.push_str(VERSION)
+    data.push_bytes(suite)
+    data.push_str(label)
+    data.push_bytes(ikm)
+    std.crypto.hkdf_sha256_extract(salt, data)
+}
+
+priv fn expand(suite: [u8], prk: [u8], label: str, info: [u8], len: u64) -> Vec<u8> fails { HpkeError } {
+    let data = std.bytes.Bytes.new()
+    data.push_u16_be(len.to_u16())
+    data.push_str(VERSION)
+    data.push_bytes(suite)
+    data.push_str(label)
+    data.push_bytes(info)
+    std.crypto.hkdf_sha256_expand(prk, data, len) catch { std.crypto.HkdfError.OutputTooLong => fail .Limit }
+}
+
+/// The key pair that keying material stands for.
+pub fn derive_key_pair(ikm: [u8]) -> voice.p256.KeyPair fails { HpkeError } {
+    let prk = extract(KEM_SUITE, [], "dkp_prk", ikm)
+    for counter in 0..256 {
+        let candidate = expand(KEM_SUITE, prk, "candidate", [counter.to_u8()], voice.p256.PRIVATE_LEN)?
+        let private: [u8; 32] = [0; 32]
+        for i in 0..32 { private[i] = candidate[i] }
+        let made = try voice.p256.key_pair(private)
+        if made is .Ok(pair) { return pair }
+    }
+    fail .Limit
+}
+
+/// The secret both sides reach from one Diffie-Hellman exchange.
+priv fn shared_secret(private: [u8; 32], peer: [u8], enc: [u8], receiver: [u8]) -> Vec<u8> fails { HpkeError } {
+    let dh = tls.p256_shared(private, peer) catch { tls.BadKeyShare => fail .BadPoint }
+    let prk = extract(KEM_SUITE, [], "eae_prk", dh.expose())
+    tls.Secret32.wipe(move dh)
+    let context = std.bytes.Bytes.new()
+    context.push_bytes(enc)
+    context.push_bytes(receiver)
+    expand(KEM_SUITE, prk, "shared_secret", context, 32)?
+}
+
+struct Keys { key: Vec<u8>, nonce: Vec<u8> }
+
+priv fn schedule(shared: [u8], info: [u8]) -> Keys fails { HpkeError } {
+    let context = std.bytes.Bytes.new()
+    // Base mode: no pre-shared key.
+    context.push_byte(0)
+    context.push_bytes(extract(SUITE, [], "psk_id_hash", []))
+    context.push_bytes(extract(SUITE, [], "info_hash", info))
+    let secret = extract(SUITE, shared, "secret", [])
+    Keys {
+        key: expand(SUITE, secret, "key", context, KEY_LEN)?,
+        nonce: expand(SUITE, secret, "base_nonce", context, NONCE_LEN)?,
+    }
+}
+
+/// Encrypts for the holder of `public`. `seed` must be 32 fresh random bytes for each message.
+pub fn seal(public: [u8], info: [u8], aad: [u8], plain: [u8], seed: [u8]) -> Sealed fails { HpkeError } {
+    let once = derive_key_pair(seed)?
+    let keys = schedule(shared_secret(once.private, public, once.public, public)?, info)?
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(keys.key, keys.nonce, aad, plain, mut out) catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength |
+            std.crypto.AeadError.InputTooLong => fail .Limit
+    }
+    Sealed { enc: once.public.to_vec(), ciphertext: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// Decrypts a message sealed for `key`.
+pub fn open(key: voice.p256.KeyPair, enc: [u8], info: [u8], aad: [u8], ciphertext: [u8]) -> Vec<u8> fails { HpkeError } {
+    let keys = schedule(shared_secret(key.private, enc, enc, key.public)?, info)?
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(keys.key, keys.nonce, aad, ciphertext, mut out) catch {
+        std.crypto.AeadError.BadTag => fail .BadMessage
+        std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength |
+            std.crypto.AeadError.InputTooLong => fail .Limit
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

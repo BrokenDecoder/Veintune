@@ -1,0 +1,29 @@
+/// Songs on Audius, whose artists put them there for everyone to stream.
+namespace music.audius
+
+const API: str = "https://api.audius.co/v1"
+const WHOSE: str = "Audius"
+
+/// What a search answered with, without songs that are deleted, for members only or not to be streamed.
+fn read(answer: std.json.Value) -> Vec<music.Song> fails { music.Trouble } {
+    let .Some(found) = answer.get_view("data") else { fail music.trouble("the answer of $WHOSE has no songs in it") }
+    let out: Vec<music.Song> = []
+    for i in 0..found.len() {
+        let .Some(t) = found.at_view(i) else { break }
+        let id = music.word(t, "id")
+        if id.is_empty() || !music.is_on(t, "is_streamable") || music.is_on(t, "is_stream_gated") || music.is_on(t, "is_delete") { continue }
+        out.push(music.Song {
+            title: music.word(t, "title"),
+            author: if t.get_view("user") is .Some(u) { music.word(u, "name") } else { "" },
+            length_ms: music.seconds(t, "duration"),
+            url: "$API/tracks/${music.escaped(id)}/stream",
+            kind: "mp3",
+            cover: if t.get_view("artwork") is .Some(a) { music.word(a, "480x480") } else { "" },
+        })
+    }
+    out
+}
+
+pub fn search(words: str, count: u64) -> Vec<music.Song> needs { http.Client } fails { music.Trouble } {
+    read(music.ask("$API/tracks/search?query=${music.escaped(words)}&limit=$count", WHOSE)?)?
+}

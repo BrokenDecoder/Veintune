@@ -1,0 +1,52 @@
+/// Column of places with a plate that slides to the current one; narrow, it shows icons alone.
+namespace serumui.components
+
+priv const NAV_ROW_H: f32 = 42.0
+priv const NAV_GAP: f32 = 3.0
+priv const NAV_LABEL_FROM: f32 = 120.0
+
+pub struct NavItem { pub label: str, pub symbol: str }
+
+/// `active` past the last item leaves the plate out.
+pub fn nav_rail<Msg>(
+    mut v: ui.View<Msg>, key: str, items: [NavItem], active: u64, width: f32,
+    p: serumui.Palette, pick: |u64| -> Msg
+) {
+    let held = active < items.len()
+    let row = std.num.min(active, items.len() - 1u64).to_f32()
+    let tall = items.len().to_f32() * (NAV_ROW_H + NAV_GAP) - NAV_GAP
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: tall } }) { mut v =>
+        let y = v.spring("plate", row * (NAV_ROW_H + NAV_GAP), motion.MORPH)
+        let plate_sid = v.style(ui.Style { bg: .Some(p.selected), radius: 11.0, opacity: if held { 1.0 } else { 0.0 } })
+        let mark_sid = v.style(ui.Style { bg: .Some(p.link), corners: .Capsule })
+        v.col("rail", ui.Box { h: .Fill }) { mut v =>
+            v.decorative()
+            v.spacer("above", .Fill, .Fixed { pt: std.num.max(y, 0.0) })
+            v.row("plate", ui.Box { h: .Fixed { pt: NAV_ROW_H }, align: .Center, style: plate_sid }) { mut v =>
+                v.rect("mark", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 20.0 }, style: mark_sid })
+            }
+        }
+        v.col("items", ui.Box { gap: NAV_GAP }) { mut v =>
+            for i in 0..items.len() {
+                let on = i == active
+                let ink = if on { p.text } else { p.muted }
+                let st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(p.text.with_alpha(0.05))
+                    pressed_bg: .Some(p.text.with_alpha(0.1))
+                    radius: 11.0
+                    pad: ui.Insets { left: 13.0, top: 0.0, right: 8.0, bottom: 0.0 }
+                    clip_children: true
+                })
+                v.row_ix(i, ui.Box { h: .Fixed { pt: NAV_ROW_H }, gap: 13.0, align: .Center, style: st }) { mut v =>
+                    v.on_click(pick(i))
+                    v.describe_label(items[i].label)
+                    v.system_symbol("icon", items[i].symbol, 18.0, 15.0, 0u8, .Color { color: if on { p.link } else { ink } })
+                    if width >= NAV_LABEL_FROM {
+                        v.text("label", items[i].label, v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ink), fade_enter: true }))
+                    }
+                }
+            }
+        }
+    }
+}

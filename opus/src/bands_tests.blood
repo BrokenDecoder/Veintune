@@ -1,0 +1,11 @@
+namespace opus.bands_tests
+
+test "operators_bind_as_the_band_code_expects" {
+    let got: u64 = 0xFF
+    let n: u64 = 3
+    assert got & (1 << n) - 1 == 7
+    assert got & 7 << 1 == 14
+    assert 1 | 1 << n == 9
+    let a: i64 = 3
+    assert a * 5 << 2 >> 1 == 30
+}

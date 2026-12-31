@@ -1,0 +1,45 @@
+/// Radio stations from Radio Browser, a directory that listeners keep.
+namespace music.radio
+
+const API: str = "https://all.api.radio-browser.info/json"
+const WHOSE: str = "Radio Browser"
+/// Asked for beyond what is wanted, as some are left out.
+const SPARE: u64 = 3
+
+/// Stations that send MP3 in one piece. Windows wants half a minute of AAC before it plays any of it.
+fn read(answer: std.json.Value, count: u64) -> Vec<music.Song> {
+    let out: Vec<music.Song> = []
+    for i in 0..answer.len() {
+        let .Some(s) = answer.at_view(i) else { break }
+        let id = music.word(s, "stationuuid")
+        let is_list = if s.get_view("hls") is .Some(n) { (n.as_f64() ?? 0.0) != 0.0 } else { false }
+        if !is_id(id) || is_list || music.word(s, "codec") != "MP3" || out.len() == count { continue }
+        let place = music.word(s, "country")
+        out.push(music.Song { title: music.word(s, "name").trim().clone(), author: if place.is_empty() { "Radio" } else { place }, length_ms: 0, url: "", part: id, kind: "mp3", cover: music.word(s, "favicon") })
+    }
+    out
+}
+
+/// Whether `id` is made like those of stations, and so fits into an address.
+fn is_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) && b != 45 { return false }
+    }
+    true
+}
+
+pub fn search(words: str, count: u64) -> Vec<music.Song> needs { http.Client } fails { music.Trouble } {
+    let more = "codec=MP3&hidebroken=true&order=clickcount&reverse=true&limit=${count * SPARE}"
+    read(music.ask("$API/stations/search?name=${music.escaped(words.trim())}&$more", WHOSE)?, count)
+}
+
+/// Where a station sends from. Asking counts as one listener, which orders the directory.
+pub fn address(id: str) -> str needs { http.Client } fails { music.Trouble } {
+    if !is_id(id) { fail music.trouble("this is no station") }
+    let answer = music.ask("$API/url/$id", WHOSE)?
+    let url = music.word(answer, "url")
+    if !url.starts_with("https://") && !url.starts_with("http://") { fail music.trouble("$WHOSE no longer knows this station") }
+    url
+}

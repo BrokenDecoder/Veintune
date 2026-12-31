@@ -1,0 +1,235 @@
+/// The transform between sound and frequencies (section 4.3.7), on a Fourier transform of a quarter of its size.
+namespace opus.mdct
+
+const TURN: f64 = 6.283185307179586
+pub const OVERLAP: u64 = 120
+
+/// Tables for one size. `size` is how many frequencies there are.
+pub struct Plan {
+    pub size: u64
+    priv twist: Vec<f32>
+    priv order: Vec<u64>
+    priv turns: Vec<f32>
+    priv radices: Vec<u64>
+}
+
+pub fn plan(size: u64) -> Plan {
+    let whole = (2 * size).to_f64()
+    let points = size / 2
+    let twist: Vec<f32> = Vec.with_capacity(size)
+    for i in 0..size { twist.push(std.f64.cos(TURN * (i.to_f64() + 0.125) / whole).to_f32()) }
+    let turns: Vec<f32> = Vec.with_capacity(2 * points)
+    for i in 0..points {
+        let a = TURN * i.to_f64() / points.to_f64()
+        turns.push(std.f64.cos(a).to_f32())
+        turns.push((0.0 - std.f64.sin(a)).to_f32())
+    }
+    let radices: Vec<u64> = []
+    let rest = points
+    for r in [4u64, 2, 3, 5] {
+        while rest % r == 0 {
+            radices.push(r)
+            rest = rest / r
+        }
+    }
+    let order: Vec<u64> = Vec.filled(points, 0)
+    place(mut order, radices, radices.len(), 0, 0, 1, points)
+    Plan { size, twist, order, turns, radices }
+}
+
+/// Where each input goes: `order[from]` is its place.
+priv fn place(mut order: Vec<u64>, radices: Vec<u64>, depth: u64, at: u64, from: u64, stride: u64, size: u64) {
+    if depth == 0 {
+        order[from] = at
+        return
+    }
+    let r = radices[depth - 1]
+    for q in 0..r { place(mut order, radices, depth - 1, at + q * (size / r), from + q * stride, stride * r, size / r) }
+}
+
+priv fn fourier(p: Plan, mut w: Vec<f32>) {
+    let points = p.size / 2
+    let m: u64 = 1
+    for r in p.radices {
+        let step = points / (m * r)
+        match r {
+            2 => { by_two(p.turns, mut w, points, m, step) }
+            3 => { by_three(p.turns, mut w, points, m, step) }
+            4 => { by_four(p.turns, mut w, points, m, step) }
+            _ => { by_five(p.turns, mut w, points, m, step) }
+        }
+        m = m * r
+    }
+}
+
+priv fn times(t: Vec<f32>, w: Vec<f32>, k: u64, at: u64) -> (f32, f32) {
+    let c = t[2 * k]
+    let s = t[2 * k + 1]
+    let re = w[2 * at]
+    let im = w[2 * at + 1]
+    (re * c - im * s, re * s + im * c)
+}
+
+priv fn set(mut w: Vec<f32>, at: u64, re: f32, im: f32) {
+    w[2 * at] = re
+    w[2 * at + 1] = im
+}
+
+priv fn by_two(t: Vec<f32>, mut w: Vec<f32>, points: u64, m: u64, step: u64) {
+    for g in 0..points / (2 * m) {
+        for j in 0..m {
+            let a = g * 2 * m + j
+            let (br, bi) = times(t, w, j * step, a + m)
+            let ar = w[2 * a]
+            let ai = w[2 * a + 1]
+            set(mut w, a, ar + br, ai + bi)
+            set(mut w, a + m, ar - br, ai - bi)
+        }
+    }
+}
+
+priv fn by_three(t: Vec<f32>, mut w: Vec<f32>, points: u64, m: u64, step: u64) {
+    let half_root: f32 = 0.8660254
+    for g in 0..points / (3 * m) {
+        for j in 0..m {
+            let a = g * 3 * m + j
+            let (br, bi) = times(t, w, j * step, a + m)
+            let (cr, ci) = times(t, w, 2 * j * step, a + 2 * m)
+            let ar = w[2 * a]
+            let ai = w[2 * a + 1]
+            let sr = br + cr
+            let si = bi + ci
+            let dr = half_root * (br - cr)
+            let di = half_root * (bi - ci)
+            let mr = ar - 0.5 * sr
+            let mi = ai - 0.5 * si
+            set(mut w, a, ar + sr, ai + si)
+            set(mut w, a + m, mr + di, mi - dr)
+            set(mut w, a + 2 * m, mr - di, mi + dr)
+        }
+    }
+}
+
+priv fn by_four(t: Vec<f32>, mut w: Vec<f32>, points: u64, m: u64, step: u64) {
+    for g in 0..points / (4 * m) {
+        for j in 0..m {
+            let a = g * 4 * m + j
+            let (br, bi) = times(t, w, j * step, a + m)
+            let (cr, ci) = times(t, w, 2 * j * step, a + 2 * m)
+            let (dr, di) = times(t, w, 3 * j * step, a + 3 * m)
+            let ar = w[2 * a]
+            let ai = w[2 * a + 1]
+            let (pr, pi) = (ar + cr, ai + ci)
+            let (qr, qi) = (ar - cr, ai - ci)
+            let (rr, ri) = (br + dr, bi + di)
+            let (sr, si) = (br - dr, bi - di)
+            set(mut w, a, pr + rr, pi + ri)
+            set(mut w, a + m, qr + si, qi - sr)
+            set(mut w, a + 2 * m, pr - rr, pi - ri)
+            set(mut w, a + 3 * m, qr - si, qi + sr)
+        }
+    }
+}
+
+priv fn by_five(t: Vec<f32>, mut w: Vec<f32>, points: u64, m: u64, step: u64) {
+    let (c1, s1): (f32, f32) = (0.30901699, 0.95105652)
+    let (c2, s2): (f32, f32) = (-0.80901699, 0.58778525)
+    for g in 0..points / (5 * m) {
+        for j in 0..m {
+            let a = g * 5 * m + j
+            let (br, bi) = times(t, w, j * step, a + m)
+            let (cr, ci) = times(t, w, 2 * j * step, a + 2 * m)
+            let (dr, di) = times(t, w, 3 * j * step, a + 3 * m)
+            let (er, ei) = times(t, w, 4 * j * step, a + 4 * m)
+            let ar = w[2 * a]
+            let ai = w[2 * a + 1]
+            let (pr, pi) = (br + er, bi + ei)
+            let (qr, qi) = (br - er, bi - ei)
+            let (rr, ri) = (cr + dr, ci + di)
+            let (sr, si) = (cr - dr, ci - di)
+            let (ur, ui) = (ar + c1 * pr + c2 * rr, ai + c1 * pi + c2 * ri)
+            let (vr, vi) = (s1 * qi + s2 * si, s1 * qr + s2 * sr)
+            let (xr, xi) = (ar + c2 * pr + c1 * rr, ai + c2 * pi + c1 * ri)
+            let (yr, yi) = (s2 * qi - s1 * si, s2 * qr - s1 * sr)
+            set(mut w, a, ar + pr + rr, ai + pi + ri)
+            set(mut w, a + m, ur + vr, ui - vi)
+            set(mut w, a + 4 * m, ur - vr, ui + vi)
+            set(mut w, a + 2 * m, xr + yr, xi - yi)
+            set(mut w, a + 3 * m, xr - yr, xi + yi)
+        }
+    }
+}
+
+/// From frequencies (every `stride`th of `freq` from `from`) to sound at `at`, laid over what the block before left.
+pub fn to_sound(p: Plan, freq: Vec<f32>, from: u64, stride: u64, mut out: Vec<f32>, at: u64, mut work: Vec<f32>) {
+    let n2 = p.size
+    let n4 = n2 / 2
+    for i in 0..n4 {
+        let low = freq[from + 2 * i * stride]
+        let high = freq[from + stride * (n2 - 1 - 2 * i)]
+        let t0 = p.twist[i]
+        let t1 = p.twist[n4 + i]
+        set(mut work, p.order[i], low * t0 - high * t1, high * t0 + low * t1)
+    }
+    fourier(p, mut work)
+    let mid = at + OVERLAP / 2
+    for i in 0..n4 {
+        let im = work[2 * i]
+        let re = work[2 * i + 1]
+        let t0 = p.twist[i]
+        let t1 = p.twist[n4 + i]
+        out[mid + 2 * i] = re * t0 + im * t1
+        out[mid + n2 - 1 - 2 * i] = re * t1 - im * t0
+    }
+    for i in 0..OVERLAP / 2 {
+        let last = OVERLAP - 1 - i
+        let x1 = out[at + last]
+        let x2 = out[at + i]
+        let w1 = opus.celt_tables.WINDOW[i]
+        let w2 = opus.celt_tables.WINDOW[last]
+        out[at + i] = w2 * x2 - w1 * x1
+        out[at + last] = w1 * x2 + w2 * x1
+    }
+}
+
+/// From the `size + OVERLAP` samples at `at` to frequencies, written to every `stride`th place from `to`.
+pub fn to_freq(p: Plan, sound: Vec<f32>, at: u64, mut freq: Vec<f32>, to: u64, stride: u64, mut work: Vec<f32>) {
+    let n2 = p.size
+    let n4 = n2 / 2
+    let half = OVERLAP / 2
+    let edge = OVERLAP / 4
+    let scale = 1.0 / n4.to_f64().to_f32()
+    for i in 0..n4 {
+        let a = at + half + 2 * i
+        let b = at + half + n2 - 1 - 2 * i
+        let re: f32 = 0.0
+        let im: f32 = 0.0
+        if i < edge {
+            let w1 = opus.celt_tables.WINDOW[half + 2 * i]
+            let w2 = opus.celt_tables.WINDOW[half - 1 - 2 * i]
+            re = w2 * sound[a + n2] + w1 * sound[b]
+            im = w1 * sound[a] - w2 * sound[b - n2]
+        } else if i < n4 - edge {
+            re = sound[b]
+            im = sound[a]
+        } else {
+            let k = 2 * (i - (n4 - edge))
+            let w1 = opus.celt_tables.WINDOW[k]
+            let w2 = opus.celt_tables.WINDOW[OVERLAP - 1 - k]
+            re = w2 * sound[b] - w1 * sound[a - n2]
+            im = w2 * sound[a] + w1 * sound[b + n2]
+        }
+        let t0 = p.twist[i]
+        let t1 = p.twist[n4 + i]
+        set(mut work, p.order[i], (re * t0 - im * t1) * scale, (im * t0 + re * t1) * scale)
+    }
+    fourier(p, mut work)
+    for i in 0..n4 {
+        let re = work[2 * i]
+        let im = work[2 * i + 1]
+        let t0 = p.twist[i]
+        let t1 = p.twist[n4 + i]
+        freq[to + 2 * i * stride] = im * t1 - re * t0
+        freq[to + stride * (n2 - 1 - 2 * i)] = re * t1 + im * t0
+    }
+}

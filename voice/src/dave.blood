@@ -1,0 +1,279 @@
+/// A DAVE session: keeps the MLS group of a call in step with the voice gateway, and tells which
+/// key to send with.
+///
+/// Audio is never sent in the clear while the gateway says the call is end-to-end encrypted.
+namespace voice.dave
+
+/// The protocol version this client knows.
+pub const VERSION: u64 = 1
+/// How many of our own commits are kept while the gateway picks one.
+const MAX_MADE: u64 = 32
+
+/// What to send back to the voice gateway.
+pub enum Answer {
+    KeyPackage { bytes: Vec<u8> }
+    CommitWelcome { bytes: Vec<u8> }
+    Ready { transition: u64 }
+    Invalid { transition: u64 }
+}
+
+pub struct Session {
+    user: u64,
+    group_id: Vec<u8>,
+    signer: voice.p256.KeyPair,
+    /// The version in use for sending; zero means the call is not end-to-end encrypted.
+    version: u64,
+    gateway: Option<voice.mls_message.ExternalSender>,
+    joiner: Option<voice.mls_group.Joiner>,
+    /// The group: one with only us in it until a first commit or welcome.
+    group: Option<voice.mls_group.Group>,
+    joined: bool,
+    proposals: Vec<voice.mls_message.Proposal>,
+    made: Vec<voice.mls_group.Made>,
+    /// Users the gateway says are in the call.
+    present: Set<u64>,
+    /// Transitions that wait to be executed, with the version each leads to.
+    waiting: Map<u64, u64>,
+    sender: Option<voice.frame.Sender>,
+}
+
+/// A session for one voice connection, with a signing key of its own.
+pub fn create(user: u64, channel: u64) -> Session needs { std.sys.Random } fails { voice.codec.Refused } {
+    let id = std.bytes.Bytes.new()
+    id.push_u64_be(channel)
+    let signer = voice.mls_crypto.key_pair(voice.mls_crypto.random(voice.mls_crypto.HASH_LEN)?)?
+    Session {
+        user, group_id: voice.codec.done(move id), signer, version: 0, gateway: .None, joiner: .None,
+        group: .None, joined: false, proposals: [], made: [], present: Set.new(), waiting: Map.new(), sender: .None,
+    }
+}
+
+priv fn identity(user: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(user)
+    voice.codec.done(move out)
+}
+
+/// Forgets the group and prepares to join a new one. Answers with the key package to send.
+priv fn restart(mut s: Session) -> Vec<Answer> needs { std.sys.Random } fails { voice.codec.Refused } {
+    let joiner = voice.mls_group.prepare(s.signer, identity(s.user))?
+    let bytes = joiner.package.raw.clone()
+    s.joiner = .Some(joiner)
+    s.group = .None
+    s.joined = false
+    s.proposals = []
+    s.made = []
+    make_own_group(mut s)?
+    // The gateway's clients send the bare key package, though the white paper wraps it.
+    [.KeyPackage { bytes }]
+}
+
+/// Makes the group with only us in it, once both the gateway's key and our own are known.
+priv fn make_own_group(mut s: Session) needs { std.sys.Random } fails { voice.codec.Refused } {
+    if s.joined { return }
+    if s.joiner is .Some(joiner) && s.gateway is .Some(gateway) {
+        s.group = .Some(voice.mls_group.create(joiner, s.group_id, gateway)?)
+        s.proposals = []
+        s.made = []
+        // With nobody else to hear it, audio can be sent under our own group's key at once.
+        if s.sender.is_none() { use_group_key(mut s)? }
+    }
+}
+
+priv fn use_group_key(mut s: Session) fails { voice.codec.Refused } {
+    if s.group is .Some(g) { s.sender = .Some(voice.frame.sender(g, s.user)?) }
+}
+
+/// The version the gateway starts the call with.
+pub fn start(mut s: Session, version: u64) -> Vec<Answer> needs { std.sys.Random } fails { voice.codec.Refused } {
+    if version > VERSION { fail voice.codec.refused("the call uses a newer DAVE version") }
+    s.version = version
+    if version == 0 { return [] }
+    restart(mut s)?
+}
+
+/// Opcode 25: the gateway's own key.
+pub fn external_sender(mut s: Session, bytes: [u8]) needs { std.sys.Random } fails { voice.codec.Refused } {
+    let gateway = voice.mls_message.read_external_sender(bytes)?
+    if s.gateway is .Some(old) {
+        if old.raw == gateway.raw { return }
+        if s.joined { fail voice.codec.refused("the gateway's key changed during a call") }
+    }
+    s.gateway = .Some(gateway)
+    make_own_group(mut s)?
+}
+
+/// Opcodes 11 and 13: users come and go.
+pub fn connected(mut s: Session, users: Vec<u64>) { for u in users { let _ = s.present.insert(u) } }
+
+pub fn disconnected(mut s: Session, user: u64) { let _ = s.present.remove(user) }
+
+/// Whether a member is a user the gateway told us about.
+priv fn is_present(s: Session, leaf: voice.mls_tree.Leaf) -> bool {
+    if leaf.identity.len() != 8 { return false }
+    let user: u64 = 0
+    for b in leaf.identity { user = (user << 8) | b.to_u64() }
+    user == s.user || s.present.contains(user)
+}
+
+/// The proposals left after an append or a revoke.
+priv fn updated(s: Session, g: voice.mls_group.Group, gateway: voice.mls_message.ExternalSender, bytes: [u8])
+    -> Vec<voice.mls_message.Proposal> fails { voice.codec.Refused } {
+    let r = voice.codec.reading(bytes)
+    let revoke = voice.codec.number(mut r, 1)?
+    let list = voice.codec.reading(voice.codec.vec(mut r)?)
+    voice.codec.finish(r)?
+    let out = s.proposals.clone()
+    while voice.codec.left(list) > 0 {
+        if revoke == 1 {
+            let gone = voice.codec.vec(mut list)?
+            let kept = out.filter { p => p.reference != gone }
+            if kept.len() == out.len() { fail voice.codec.refused("an unknown proposal is revoked") }
+            out = kept
+            continue
+        }
+        if revoke != 0 { fail voice.codec.refused("proposals are neither added nor revoked") }
+        let p = voice.mls_message.read_proposal(mut list, gateway, g.group_id, g.epoch)?
+        if p.change is .Add { package } {
+            if !is_present(s, package.leaf) { fail voice.codec.refused("someone who is not in the call would be added") }
+        }
+        for q in out {
+            if q.reference == p.reference { fail voice.codec.refused("a proposal came twice") }
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// Opcode 27: changes to the group. Answers with a commit for all that are waiting.
+pub fn proposals(mut s: Session, bytes: [u8]) -> Vec<Answer> needs { std.sys.Random } fails { voice.codec.Refused } {
+    // Without a group there is nothing to change; the gateway expects these to be ignored.
+    if s.group is .Some(g) && s.gateway is .Some(gateway) {
+        let next = updated(s, g, gateway, bytes)?
+        s.proposals = next
+        if s.proposals.is_empty() { return [] }
+        let made = voice.mls_group.commit(g, s.proposals)?
+        let out = made.message.clone()
+        for b in made.welcome ?? [] { out.push(b) }
+        if s.made.len() >= MAX_MADE { s.made = s.made.slice(1, s.made.len()) }
+        s.made.push(made)
+        return [.CommitWelcome { bytes: out }]
+    }
+    []
+}
+
+/// Splits the transition number from the message after it.
+priv fn with_transition(bytes: [u8]) -> (u64, Vec<u8>) fails { voice.codec.Refused } {
+    let r = voice.codec.reading(bytes)
+    let transition = voice.codec.number(mut r, 2)?
+    let rest = voice.codec.left(r)
+    (transition, voice.codec.take(mut r, rest)?)
+}
+
+priv fn enter(mut s: Session, g: voice.mls_group.Group) {
+    s.group = .Some(g.clone())
+    s.joined = true
+    s.proposals = []
+    s.made = []
+    s.joiner = .None
+}
+
+/// Takes on a new group: at once for transition zero, else when the gateway says so.
+priv fn arrived(mut s: Session, transition: u64) -> Vec<Answer> fails { voice.codec.Refused } {
+    if transition == 0 {
+        use_group_key(mut s)?
+        return []
+    }
+    s.waiting.insert(transition, VERSION)
+    [.Ready { transition }]
+}
+
+/// Tells the gateway a message was no good, and starts over.
+priv fn recover(mut s: Session, transition: u64) -> Vec<Answer> needs { std.sys.Random } fails { voice.codec.Refused } {
+    let out: Vec<Answer> = [.Invalid { transition }]
+    for a in restart(mut s)? { out.push(a.clone()) }
+    out
+}
+
+priv fn next_group(s: Session, g: voice.mls_group.Group, message: [u8]) -> voice.mls_group.Group fails { voice.codec.Refused } {
+    for m in s.made {
+        if std.bytes.eq(m.message, message) { return m.next.clone() }
+    }
+    if !s.joined { fail voice.codec.refused("a commit came before the welcome") }
+    voice.mls_group.follow(g, message, s.proposals)?
+}
+
+/// Opcode 29: the commit the gateway picked.
+pub fn commit(mut s: Session, bytes: [u8]) -> Vec<Answer> needs { std.sys.Random } fails { voice.codec.Refused } {
+    let (transition, message) = with_transition(bytes)?
+    let current = s.group.clone()
+    let .Some(g) = current else { return [] }
+    let next = try next_group(s, g, message)
+    match move next {
+        .Ok(n) => {
+            enter(mut s, n)
+            arrived(mut s, transition)?
+        },
+        .Err(_) => recover(mut s, transition)?,
+    }
+}
+
+priv fn welcomed(s: Session, message: [u8]) -> voice.mls_group.Group fails { voice.codec.Refused } {
+    if s.joined { fail voice.codec.refused("a welcome came to a member") }
+    if s.joiner is .Some(joiner) && s.gateway is .Some(gateway) {
+        let g = voice.mls_group.join(joiner, message, s.group_id, gateway)?
+        for (_, leaf) in voice.mls_tree.members(g.tree) {
+            if !is_present(s, leaf) { fail voice.codec.refused("someone who is not in the call is in the group") }
+        }
+        return g
+    }
+    fail voice.codec.refused("a welcome came unasked")
+}
+
+/// Opcode 30: the way into a group that others made.
+pub fn welcome(mut s: Session, bytes: [u8]) -> Vec<Answer> needs { std.sys.Random } fails { voice.codec.Refused } {
+    let (transition, message) = with_transition(bytes)?
+    let entered = try welcomed(s, message)
+    match move entered {
+        .Ok(g) => {
+            enter(mut s, g)
+            arrived(mut s, transition)?
+        },
+        .Err(_) => recover(mut s, transition)?,
+    }
+}
+
+/// Opcode 24: a new version, or with epoch 1 a new group.
+pub fn prepare_epoch(mut s: Session, version: u64, epoch: u64) -> Vec<Answer>
+    needs { std.sys.Random } fails { voice.codec.Refused } {
+    if version > VERSION { fail voice.codec.refused("the call uses a newer DAVE version") }
+    if epoch != 1 { return [] }
+    restart(mut s)?
+}
+
+/// Opcode 21: a change of version is coming.
+pub fn prepare_transition(mut s: Session, version: u64, transition: u64) -> Vec<Answer> fails { voice.codec.Refused } {
+    if version > VERSION { fail voice.codec.refused("the call uses a newer DAVE version") }
+    s.waiting.insert(transition, version)
+    if transition == 0 {
+        execute(mut s, 0)?
+        return []
+    }
+    [.Ready { transition }]
+}
+
+/// Opcode 22: the change takes effect.
+pub fn execute(mut s: Session, transition: u64) fails { voice.codec.Refused } {
+    let .Some(version) = s.waiting.remove(transition) else { return }
+    s.version = version
+    if version != 0 { use_group_key(mut s)? }
+}
+
+/// Makes a frame ready to send. Nothing comes back while the call's key is not known yet.
+pub fn seal(mut s: Session, opus: [u8]) -> Option<Vec<u8>> fails { voice.codec.Refused } {
+    if s.version == 0 { return .Some(opus.to_vec()) }
+    let .Some(sender) = std.mem.take(mut s.sender) else { return .None }
+    let out = voice.frame.seal(mut sender, opus)?
+    s.sender = .Some(sender)
+    .Some(out)
+}

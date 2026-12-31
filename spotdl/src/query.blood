@@ -1,0 +1,149 @@
+/// Turns command-line queries into songs.
+namespace spotdl.query
+
+/// What a query asks for.
+@derive(Eq)
+pub enum Request {
+    Pair { video: str, track: str }
+    Track { id: str }
+    Album { id: str }
+    Playlist { id: str }
+    SaveFile { path: str }
+    Text { words: str }
+    Unsupported { reason: str }
+}
+
+const SOURCES: [str; 4] = ["watch?v=", "youtu.be/", "soundcloud.com/", "bandcamp.com/"]
+const NOT_PORTED: [str; 9] = [
+    "album:", "playlist:", "artist:", "https://spotify.link/", "saved", "all-user-playlists",
+    "all-user-followed-artists", "all-user-saved-albums", "all-saved-playlists",
+]
+
+priv fn names_source(text: str) -> bool {
+    for i in 0..SOURCES.len() {
+        if text.contains(SOURCES[i]) { return true }
+    }
+    false
+}
+
+/// Drops the `/intl-xx/` part Spotify puts into localized urls.
+priv fn without_locale(url: str) -> str {
+    let found: Option<u64> = try url.find("/intl-")
+    let .Some(at) = found else { return url.clone() }
+    let close: Option<u64> = try url.find_from("/", at + 1)
+    let .Some(end) = close else { return url.clone() }
+    "${url[0..at]}${url[end..url.len()]}"
+}
+
+priv fn spotify_request(url: str) -> Request {
+    if spotdl.spotify.id_of(url, "track") is .Some(id) { return .Track(id) }
+    if spotdl.spotify.id_of(url, "playlist") is .Some(id) { return .Playlist(id) }
+    if spotdl.spotify.id_of(url, "album") is .Some(id) { return .Album(id) }
+    .Unsupported("only Spotify track, album and playlist urls are supported: $url")
+}
+
+priv fn pair_request(query: str) -> Request {
+    let halves = query.split("|")
+    if !names_source(halves[0]) || !halves[1].contains("spotify") {
+        return .Unsupported("Incorrect format used, please use \"YouTubeURL|SpotifyURL\"")
+    }
+    if spotdl.spotify.id_of(halves[1], "track").is_none() { return .Unsupported("no Spotify track in ${halves[1]}") }
+    .Pair { video: halves[0].clone(), track: halves[1].clone() }
+}
+
+/// Decides what `raw` asks for.
+pub fn classify(raw: str) -> Request {
+    let query = without_locale(raw)
+    let spotify = query.contains("open.spotify.com")
+    if names_source(query) && spotify && query.contains("track") && query.contains("|") { return pair_request(query) }
+    if query.contains("youtube.com/") || query.contains("youtu.be/") {
+        return .Unsupported("YouTube urls need a Spotify url too: \"YouTubeURL|SpotifyURL\"")
+    }
+    if spotify { return spotify_request(query) }
+    for i in 0..NOT_PORTED.len() {
+        let word = NOT_PORTED[i]
+        if query == word || ((word.ends_with(":") || word.ends_with("/")) && query.contains(word)) {
+            return .Unsupported("this query is not supported by the port: $query")
+        }
+    }
+    if query.ends_with(".spotdl") { return .SaveFile(query) }
+    .Text(query)
+}
+
+/// Adds the list's name, url and length to each of its songs. With `numbering`, the list
+/// also stands in for the album.
+pub fn from_list(list: spotdl.spotify.SongList, numbering: bool) -> Vec<spotdl.Song> {
+    let out: Vec<spotdl.Song> = []
+    for song in list.songs {
+        let member = spotdl.Song {
+            list_name: .Some(list.name.clone()), list_url: .Some(list.url.clone()),
+            list_length: .Some(list.songs.len().to_i64()), ..song.clone()
+        }
+        if numbering {
+            out.push(spotdl.Song {
+                track_number: member.list_position, tracks_count: member.list_length,
+                album_name: member.list_name.clone(), disc_number: .Some(1), disc_count: .Some(1), ..member.clone()
+            })
+        } else {
+            out.push(member)
+        }
+    }
+    out
+}
+
+/// The songs one query names.
+pub fn resolve(raw: str, numbering: bool) -> Vec<spotdl.Song> needs { spotdl.spotify.Catalog, std.sys.Fs } fails { spotdl.spotify.LookupError } {
+    match classify(raw) {
+        .Pair { video, track } => [spotdl.Song { url: track.clone(), download_url: .Some(video.clone()) }],
+        .Track(id) => [spotdl.spotify.track(id)?],
+        .Text(words) => [spotdl.spotify.search(words)?],
+        .Album(id) => from_list(spotdl.spotify.album(id)?, numbering),
+        .Playlist(id) => from_list(spotdl.spotify.playlist(id)?, numbering),
+        .SaveFile(path) => read_save_file(path)?,
+        .Unsupported(reason) => fail spotdl.spotify.LookupError { reason: reason.clone() },
+    }
+}
+
+priv fn read_save_file(path: str) -> Vec<spotdl.Song> needs { std.sys.Fs } fails { spotdl.spotify.LookupError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail spotdl.spotify.LookupError { reason: "cannot read $path" } }
+    spotdl.parse_save_file(text) catch { e => fail spotdl.spotify.LookupError { reason: "$path: ${e.reason}" } }
+}
+
+/// Fills in what `song` is missing from Spotify, keeping what it already has.
+pub fn complete(song: spotdl.Song) -> spotdl.Song needs { spotdl.spotify.Catalog } fails { spotdl.spotify.LookupError } {
+    if !song.is_partial() { return song.clone() }
+    let id = spotdl.spotify.id_of(song.url, "track") ?? song.song_id.clone()
+    let full = if id.is_empty() {
+        spotdl.spotify.search(song.display_name())?
+    } else {
+        spotdl.spotify.track(id)?
+    }
+    merge(song, full)
+}
+
+/// `song` with its unknown fields taken from `full`.
+priv fn merge(song: spotdl.Song, full: spotdl.Song) -> spotdl.Song {
+    let named = !song.name.is_empty()
+    spotdl.Song {
+        name: if named { song.name.clone() } else { full.name.clone() },
+        artists: if song.artists.is_empty() { full.artists.clone() } else { song.artists.clone() },
+        artist: if song.artist.is_empty() { full.artist.clone() } else { song.artist.clone() },
+        duration: if named { song.duration } else { full.duration },
+        url: if song.url.is_empty() { full.url.clone() } else { song.url.clone() },
+        song_id: if song.song_id.is_empty() { full.song_id.clone() } else { song.song_id.clone() },
+        genres: either(song.genres, full.genres), disc_number: either(song.disc_number, full.disc_number),
+        disc_count: either(song.disc_count, full.disc_count), album_name: either(song.album_name, full.album_name),
+        album_artist: either(song.album_artist, full.album_artist), year: either(song.year, full.year),
+        date: either(song.date, full.date), track_number: either(song.track_number, full.track_number),
+        tracks_count: either(song.tracks_count, full.tracks_count), explicit: either(song.explicit, full.explicit),
+        publisher: either(song.publisher, full.publisher), isrc: either(song.isrc, full.isrc),
+        cover_url: either(song.cover_url, full.cover_url), copyright_text: either(song.copyright_text, full.copyright_text),
+        popularity: either(song.popularity, full.popularity), album_id: either(song.album_id, full.album_id),
+        artist_id: either(song.artist_id, full.artist_id), album_type: either(song.album_type, full.album_type),
+        ..song.clone()
+    }
+}
+
+priv fn either<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> {
+    if a.is_some() { a.clone() } else { b.clone() }
+}

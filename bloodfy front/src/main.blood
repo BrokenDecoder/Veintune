@@ -1,0 +1,54 @@
+/// Bloodfy: a music player's window, drawn natively. `bloodlink.engine` plays beside it, on its own thread.
+namespace bloodfy
+
+/// YouTube's sound comes from a second copy of this program, started with this word.
+const TOOL: str = "youtube"
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, bloodfy.frame.Window, bloodfy.covers.Pictures, bloodfy.shelf.Dialog, speaker.Native, speaker.Windows.Live
+        http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default())
+    } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == TOOL { return bloodlink.youtube_tool(args.slice(1, args.len())) }
+        let here = std.sys.Process.self_path() catch {
+            e => {
+                std.sys.Stdio.eprintln("cannot find this program: $e")
+                return 3
+            }
+        }
+        let folder = std.sys.temp_dir()
+        let orders = std.sync.Channel.unbounded<bloodlink.engine.Order>()
+        let news = std.sync.Channel.unbounded<bloodlink.engine.News>()
+        let asks = std.sync.Channel.unbounded<bloodfy.covers.Ask>()
+        let covers = std.sync.Channel.unbounded<bloodfy.covers.Cover>()
+        let wishes = std.sync.Channel.unbounded<bloodfy.shelf.Ask>()
+        let shelf = std.sync.Channel.unbounded<bloodfy.shelf.Told>()
+        // Threads cannot look this up for themselves.
+        let home = if std.sys.home_dir() is .Some(h) { "$h/.bloodfy" } else { "" }
+        let code: u8 = 0
+        scope {
+            let one = fork { bloodfy.covers.run(asks, covers) }
+            let two = fork { bloodfy.covers.run(asks, covers) }
+            let three = fork { bloodfy.covers.run(asks, covers) }
+            let player = fork { bloodlink.engine.run(orders, news, bloodlink.engine.Setup { tool: [here.clone(), TOOL], folder: folder.clone() }) }
+            let reader = fork { bloodfy.shelf.run(wishes, shelf, home) }
+            code = bloodfy.frame.run(bloodfy.model.recalling(), orders, news, asks, covers, wishes, shelf)
+            bloodfy.covers.stop(asks)
+            wishes.close()
+            let _ = orders.send(.Quit)
+            std.tasks.Task.join_ok(move player)
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+            std.tasks.Task.join_ok(move three)
+            std.tasks.Task.join_ok(move reader)
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move covers)
+        std.sync.Channel.release(move wishes)
+        std.sync.Channel.release(move shelf)
+        code
+    }
+}

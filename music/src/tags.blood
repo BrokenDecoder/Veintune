@@ -1,0 +1,319 @@
+/// What a sound file says about itself: title, artist, length and picture. It reads MP3, FLAC, M4A, Ogg
+/// (Opus and Vorbis) and WAV, and only the parts it needs. A damaged file gives less, never an error.
+namespace music.tags
+
+/// `length_ms` is 0 when it is not known.
+@derive(Eq)
+pub struct Tags { pub title: str, pub artist: str, pub length_ms: u64, pub has_picture: bool }
+
+/// Largest piece of a file that is held at once; a picture has to fit.
+const MOST: u64 = 16_777_216
+/// Parts, such as frames or blocks, that are looked at before a file counts as damaged.
+const MOST_PARTS: u64 = 4_096
+/// How far back from the end the last page of an Ogg file is looked for.
+const TAIL: u64 = 131_072
+/// A week, in seconds; a longer song is a damaged one.
+const LONGEST_S: u64 = 604_800
+/// moov, udta, meta, ilst and the tag itself lie inside each other.
+const MOST_DEEP: u64 = 5
+const OPUS_RATE: u64 = 48_000
+
+/// What was gathered so far. The picture is only kept when it is wanted.
+priv struct Found { title: str, artist: str, album_artist: str, length_ms: u64, wants: bool, seen: bool, picture: Vec<u8> }
+
+priv fn nothing(wants: bool) -> Found { Found { title: "", artist: "", album_artist: "", length_ms: 0, wants, seen: false, picture: [] } }
+
+/// Up to `len` bytes from `at`; fewer at the end of the file.
+priv fn piece(f: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = std.num.min(len, MOST)
+    let out: Vec<u8> = []
+    while out.len() < want {
+        let part = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(f, at + out.len(), want - out.len(), mut part)?
+        if n == 0 { break }
+        out.push_bytes(part.view_of())
+    }
+    out
+}
+
+/// A big-endian number of `n` bytes; bytes past the end count as 0.
+priv fn big(b: Vec<u8>, at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for i in at..at + n { out = (out << 8) | (if i < b.len() { b[i].to_u64() } else { 0 }) }
+    out
+}
+
+/// The same, little-endian.
+priv fn little(b: Vec<u8>, at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..n { if at + i < b.len() { out = out | (b[at + i].to_u64() << (i * 8)) } }
+    out
+}
+
+/// The bytes from `from` to `to`, as far as they exist.
+priv fn cut(b: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
+    let end = std.num.min(to, b.len())
+    if from >= end { return [] }
+    b.slice(from, end)
+}
+
+priv fn says(b: Vec<u8>, at: u64, word: str) -> bool {
+    if at + word.len() > b.len() { return false }
+    for i in 0..word.len() { if b[at + i] != word.byte(i) { return false } }
+    true
+}
+
+/// How long `count` samples last, in milliseconds; 0 for a length that no song has.
+priv fn played(count: u64, rate: u64) -> u64 { if count / rate > LONGEST_S { 0 } else { count * 1000 / rate } }
+
+/// Text without blanks around it or control characters in it.
+priv fn clean(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { out.push_byte(if text.byte(i) < 32 { 32 } else { text.byte(i) }) }
+    out.into_str_lossy().trim().clone()
+}
+
+priv fn utf8(b: Vec<u8>) -> str { clean(std.text.from_utf8_lossy(b)) }
+
+priv fn name(mut to: str, value: str) { if to.is_empty() { to = value.clone() } }
+
+/// A second artist joins the first.
+priv fn add(mut to: str, value: str) {
+    if value.is_empty() { return }
+    to = if to.is_empty() { value.clone() } else { "$to, $value" }
+}
+
+/// Takes in a picture whose bytes are at hand.
+priv fn paint(mut t: Found, move bytes: Vec<u8>) {
+    if bytes.is_empty() || t.seen { return }
+    t.seen = true
+    if t.wants { t.picture = move bytes }
+}
+
+/// The comments of FLAC and Ogg files, from `at`.
+priv fn comments(mut t: Found, b: Vec<u8>, at: u64) {
+    let here = at + 4 + little(b, at, 4)
+    let count = std.num.min(little(b, here, 4), MOST_PARTS)
+    here += 4
+    for _ in 0..count {
+        if here + 4 > b.len() { return }
+        let end = here + 4 + little(b, here, 4)
+        let start = here + 4
+        let eq = start
+        while eq < std.num.min(end, b.len()) && b[eq] != 61 { eq += 1 }
+        let key = std.text.ascii_lower_str(utf8(cut(b, start, eq)))
+        match key {
+            "title" => name(mut t.title, utf8(cut(b, eq + 1, end))),
+            "artist" => add(mut t.artist, utf8(cut(b, eq + 1, end))),
+            "albumartist" => name(mut t.album_artist, utf8(cut(b, eq + 1, end))),
+            "metadata_block_picture" => flac_picture(mut t, std.enc.base64_decode_vec(cut(b, eq + 1, end), .Standard) ?? []),
+            _ => {},
+        }
+        here = end
+    }
+}
+
+/// The picture in a FLAC block, which Ogg files carry too.
+priv fn flac_picture(mut t: Found, b: Vec<u8>) {
+    let words = 8 + big(b, 4, 4)
+    let sizes = words + 4 + big(b, words, 4)
+    let start = sizes + 20
+    paint(mut t, cut(b, start, start + big(b, sizes + 16, 4)))
+}
+
+priv fn flac(f: std.os.Fd, at: u64, mut t: Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = at + 4
+    for _ in 0..MOST_PARTS {
+        let head = piece(f, here, 4)?
+        if head.len() < 4 { return }
+        let size = big(head, 1, 3)
+        match head[0] & 127 {
+            0 => {
+                let b = piece(f, here + 4, 34)?
+                let rate = big(b, 10, 3) >> 4
+                let samples = ((big(b, 13, 1) & 15) << 32) | big(b, 14, 4)
+                if rate > 0 { t.length_ms = played(samples, rate) }
+            },
+            4 => comments(mut t, piece(f, here + 4, size)?, 0),
+            6 => if t.wants { flac_picture(mut t, piece(f, here + 4, size)?) } else { t.seen = t.seen || size > 32 },
+            _ => {},
+        }
+        if head[0] >= 128 { return }
+        here += 4 + size
+    }
+}
+
+/// The first two packets of an Ogg stream, which say what it is and who plays.
+priv fn packets(f: std.os.Fd) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Vec<u8>> = []
+    let now: Vec<u8> = []
+    let at: u64 = 0
+    let stream: u64 = 0
+    for turn in 0..MOST_PARTS {
+        let head = piece(f, at, 27 + 255)?
+        if !says(head, 0, "OggS") || head.len() < 27 { return out }
+        let segments = head[26].to_u64()
+        if turn == 0 { stream = little(head, 14, 4) }
+        let total: u64 = 0
+        for i in 0..segments { total += big(head, 27 + i, 1) }
+        if little(head, 14, 4) == stream {
+            let body = piece(f, at + 27 + segments, total)?
+            let from: u64 = 0
+            for i in 0..segments {
+                let n = big(head, 27 + i, 1)
+                now.append_cloned(cut(body, from, from + n))
+                from += n
+                if n < 255 {
+                    out.push(std.mem.take(mut now))
+                    if out.len() == 2 { return out }
+                }
+            }
+            if now.len() > MOST { return out }
+        }
+        at += 27 + segments + total
+    }
+    out
+}
+
+priv fn ogg(f: std.os.Fd, size: u64, mut t: Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = packets(f)?
+    if first.is_empty() { return }
+    let is_opus = says(first[0], 0, "OpusHead")
+    let rate = if is_opus { OPUS_RATE } else if says(first[0], 1, "vorbis") { little(first[0], 12, 4) } else { 0 }
+    let skip = if is_opus { little(first[0], 10, 2) } else { 0 }
+    if first.len() > 1 && rate > 0 { comments(mut t, first[1], if is_opus { 8 } else { 7 }) }
+    let tail = piece(f, size - std.num.min(size, TAIL), TAIL)?
+    let last: u64 = 0
+    for i in 0..tail.len() { if tail[i] == 79 && says(tail, i, "OggS") && little(tail, i + 6, 8) != std.u64.MAX { last = little(tail, i + 6, 8) } }
+    if rate > 0 && last > skip { t.length_ms = played(last - skip, rate) }
+}
+
+/// The boxes of an MP4 file between `from` and `to`; `depth` keeps a damaged file from going on for ever.
+priv fn boxes(f: std.os.Fd, from: u64, to: u64, owner: str, depth: u64, mut t: Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = from
+    for _ in 0..MOST_PARTS {
+        if at + 8 > to { return }
+        let head = piece(f, at, 16)?
+        let (size, skip) = match big(head, 0, 4) { 0 => (to - at, 8u64), 1 => (big(head, 8, 8), 16u64), n => (n, 8u64) }
+        if size < skip || size > to - at { return }
+        let (start, end) = (at + skip, at + size)
+        let kind = big(head, 4, 4)
+        match kind {
+            // moov, udta, ilst
+            0x6D6F6F76 | 0x75647461 | 0x696C7374 => if depth > 0 { boxes(f, start, end, "", depth - 1, mut t)? },
+            // meta has four bytes before its boxes.
+            0x6D657461 => if depth > 0 { boxes(f, start + 4, end, "", depth - 1, mut t)? },
+            // mvhd
+            0x6D766864 => {
+                let b = piece(f, start, 32)?
+                let (scale, length) = if big(b, 0, 1) == 1 { (big(b, 20, 4), big(b, 24, 8)) } else { (big(b, 12, 4), big(b, 16, 4)) }
+                if scale > 0 { t.length_ms = played(length, scale) }
+            },
+            // ©nam, ©ART, aART, covr
+            0xA96E616D => if depth > 0 { boxes(f, start, end, "title", 0, mut t)? },
+            0xA9415254 => if depth > 0 { boxes(f, start, end, "artist", 0, mut t)? },
+            0x61415254 => if depth > 0 { boxes(f, start, end, "album", 0, mut t)? },
+            0x636F7672 => if depth > 0 { boxes(f, start, end, "cover", 0, mut t)? },
+            // data
+            0x64617461 => match owner {
+                "title" => name(mut t.title, utf8(piece(f, start + 8, size - std.num.min(size, skip + 8))?)),
+                "artist" => add(mut t.artist, utf8(piece(f, start + 8, size - std.num.min(size, skip + 8))?)),
+                "album" => name(mut t.album_artist, utf8(piece(f, start + 8, size - std.num.min(size, skip + 8))?)),
+                "cover" => if t.wants { paint(mut t, piece(f, start + 8, size - std.num.min(size, skip + 8))?) } else { t.seen = t.seen || size > skip + 8 },
+                _ => {},
+            },
+            _ => {},
+        }
+        at = end
+    }
+}
+
+priv fn wav(f: std.os.Fd, size: u64, mut t: Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 12
+    let rate: u64 = 0
+    for _ in 0..MOST_PARTS {
+        let head = piece(f, at, 24)?
+        if head.len() < 8 { return }
+        let len = little(head, 4, 4)
+        if says(head, 0, "fmt ") { rate = little(head, 16, 4) }
+        if says(head, 0, "data") && rate > 0 { t.length_ms = std.num.min(len, size - at - 8) * 1000 / rate }
+        if says(head, 0, "LIST") && says(head, 8, "INFO") {
+            let b = piece(f, at + 12, std.num.min(len, 65_536))?
+            let i: u64 = 0
+            while i + 8 <= b.len() && i + 4 < len {
+                let n = little(b, i + 4, 4)
+                if says(b, i, "INAM") { name(mut t.title, utf8(cut(b, i + 8, i + 8 + n)).replace("\0", "")) }
+                if says(b, i, "IART") { name(mut t.artist, utf8(cut(b, i + 8, i + 8 + n)).replace("\0", "")) }
+                i += 8 + n + n % 2
+            }
+        }
+        at += 8 + len + len % 2
+    }
+}
+
+/// Takes in what the open file says.
+priv fn gather(f: std.os.Fd, size: u64, mut t: Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = piece(f, 0, 12)?
+    if says(head, 0, "fLaC") { return flac(f, 0, mut t)? }
+    if says(head, 0, "OggS") { return ogg(f, size, mut t)? }
+    if says(head, 0, "RIFF") && says(head, 8, "WAVE") { return wav(f, size, mut t)? }
+    if says(head, 4, "ftyp") { return boxes(f, 0, size, "", MOST_DEEP, mut t)? }
+    let start = id3(f, head, mut t)?
+    if says(piece(f, start, 4)?, 0, "fLaC") { return flac(f, start, mut t)? }
+    mp3(f, start, size, mut t)?
+}
+
+/// Reads what it can: what was found before a fault counts.
+priv fn look(path: str, wants: bool) -> Found needs { std.sys.Fs } {
+    let t = nothing(wants)
+    try {
+        let size = std.sys.Fs.stat(path)?.len
+        let f = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close(move f) ?? ()
+        gather(f, size, mut t)?
+    } catch {
+        // The file may be gone or locked; its name still says something.
+        std.sys.IoError { .. } => return t,
+    }
+    t
+}
+
+priv fn leaf_of(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The name of a file without its folder and ending.
+priv fn stem(path: str) -> str {
+    let leaf = leaf_of(path)
+    let ending = music.tags.ending(path)
+    if ending.is_empty() { leaf.clone() } else { std.text.from_utf8_lossy(cut(std.bytes.of_str(leaf), 0, leaf.len() - ending.len() - 1)) }
+}
+
+/// The letters after a file's last dot, small.
+pub fn ending(path: str) -> str {
+    let leaf = leaf_of(path)
+    let parts = leaf.split(".")
+    if parts.len() < 2 { "" } else { std.text.ascii_lower_str(parts[parts.len() - 1]) }
+}
+
+/// What the file at `path` says. A file without a title goes by its name, which may be "Artist - Title".
+pub fn read(path: str) -> Tags needs { std.sys.Fs } {
+    let t = look(path, false)
+    let artist = if t.artist.is_empty() { t.album_artist.clone() } else { t.artist.clone() }
+    let title = t.title.clone()
+    if title.is_empty() {
+        title = clean(stem(path))
+        if artist.is_empty() && (try title.split_once(" - ")) is .Ok(halves) {
+            let (who, what) = (halves.before.trim().clone(), halves.after.trim().clone())
+            if !who.is_empty() && !what.is_empty() {
+                artist = who
+                title = what
+            }
+        }
+    }
+    Tags { title, artist, length_ms: t.length_ms, has_picture: t.seen }
+}
+
+/// The picture inside the file at `path`, as JPEG or PNG; empty when there is none.
+pub fn picture(path: str) -> Vec<u8> needs { std.sys.Fs } { look(path, true).picture }

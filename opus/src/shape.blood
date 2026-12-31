@@ -1,0 +1,199 @@
+/// The filter that gives speech its vowels, from its short form in the packet (RFC 6716, 4.2.7.5).
+namespace opus.shape
+
+const LOOPS: u64 = 20
+const ONE: i64 = 32768
+const FIX_TRIES: u64 = 16
+/// The most a filter may make louder: ten thousand times, as an inverse in 1/2^30.
+const LEAST_INVERSE: i64 = 107374
+/// 0.99975 in 1/2^24.
+const NEARLY_ONE: i64 = 16773022
+const ORDER_16: [u64; 16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1]
+const ORDER_10: [u64; 10] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7]
+
+/// Half a byte that says how coefficient `i` was written: the lowest bit picks its prediction, the rest its table.
+pub fn choice(wide: bool, base: u64, i: u64) -> u64 {
+    let b = (if wide { opus.silk_tables.WB_SELECT[base * 8 + i / 2] } else { opus.silk_tables.NB_SELECT[base * 5 + i / 2] }).to_u64()
+    if i % 2 == 0 { b & 15 } else { b >> 4 }
+}
+
+/// Line frequencies, between 0 and 32768, from what the packet says.
+pub fn frequencies(wide: bool, shape: Vec<i64>) -> Vec<i64> {
+    let order = shape.len() - 1
+    let base = shape[0].to_u64()
+    let step: i64 = if wide { 9830 } else { 11796 }
+    let out: Vec<i64> = Vec.filled(order, 0)
+    let rest: i64 = 0
+    for back in 0..order {
+        let i = order - 1 - back
+        let p = i + (choice(wide, base, i) & 1) * (order - 1)
+        let predict = (if wide { opus.silk_tables.WB_PREDICT[p] } else { opus.silk_tables.NB_PREDICT[p] }).to_i64()
+        let raw = shape[i + 1] << 10
+        let near: i64 = if raw > 0 { raw - 102 } else if raw < 0 { raw + 102 } else { 0 }
+        rest = (rest * predict >> 8) + (near * step >> 16)
+        let at = base * order + i
+        let weight = if wide { opus.silk_tables.WB_WEIGHT[at] } else { opus.silk_tables.NB_WEIGHT[at] }
+        let middle = (if wide { opus.silk_tables.WB_BASE[at] } else { opus.silk_tables.NB_BASE[at] }).to_i64()
+        out[i] = std.num.clamp((rest << 14) / weight + (middle << 7), 0, ONE - 1)
+    }
+    if wide { settle(mut out, opus.silk_tables.WB_APART) } else { settle(mut out, opus.silk_tables.NB_APART) }
+    out
+}
+
+/// Moves frequencies that are too close apart.
+priv fn settle(mut f: Vec<i64>, apart: [i64]) {
+    let n = f.len()
+    for _ in 0..LOOPS {
+        let least = f[0] - apart[0]
+        let at: u64 = 0
+        for i in 1..n + 1 {
+            let gap = if i == n { ONE - f[n - 1] - apart[n] } else { f[i] - f[i - 1] - apart[i] }
+            if gap < least {
+                least = gap
+                at = i
+            }
+        }
+        if least >= 0 { return }
+        if at == 0 {
+            f[0] = apart[0]
+        } else if at == n {
+            f[n - 1] = ONE - apart[n]
+        } else {
+            let half = apart[at] >> 1
+            let low = half
+            for k in 0..at { low += apart[k] }
+            let high = ONE - half
+            for k in at + 1..n + 1 { high -= apart[k] }
+            let middle = opus.fixed.round(f[at - 1] + f[at], 1)
+            f[at - 1] = (if low > high { std.num.clamp(middle, high, low) } else { std.num.clamp(middle, low, high) }) - half
+            f[at] = f[at - 1] + apart[at]
+        }
+    }
+    sort(mut f)
+    f[0] = std.num.max(f[0], apart[0])
+    for i in 1..n { f[i] = std.num.max(f[i], opus.fixed.fit16(f[i - 1] + apart[i])) }
+    f[n - 1] = std.num.min(f[n - 1], ONE - apart[n])
+    for back in 1..n {
+        let i = n - 1 - back
+        f[i] = std.num.min(f[i], f[i + 1] - apart[i + 1])
+    }
+}
+
+priv fn sort(mut f: Vec<i64>) {
+    for i in 1..f.len() {
+        let x = f[i]
+        let at = i
+        while at > 0 && x < f[at - 1] {
+            f[at] = f[at - 1]
+            at -= 1
+        }
+        f[at] = x
+    }
+}
+
+priv fn polynomial(cosines: Vec<i64>, from: u64, half: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(half + 1, 0)
+    out[0] = 65536
+    out[1] = 0 - cosines[from]
+    for k in 1..half {
+        let f = cosines[from + 2 * k]
+        out[k + 1] = opus.fixed.wrap(2 * out[k - 1] - opus.fixed.round(f * out[k], 16))
+        for back in 0..k - 1 {
+            let n = k - back
+            out[n] = opus.fixed.wrap(out[n] + out[n - 2] - opus.fixed.round(f * out[n - 1], 16))
+        }
+        out[1] -= f
+    }
+    out
+}
+
+/// The filter, in 1/4096, from line frequencies.
+pub fn filter(f: Vec<i64>) -> Vec<i64> {
+    let d = f.len()
+    let half = d / 2
+    let cosines: Vec<i64> = Vec.filled(d, 0)
+    for k in 0..d {
+        let whole = (f[k] >> 8).to_u64()
+        let c = opus.silk_tables.COSINE[whole]
+        let x = (c << 8) + (opus.silk_tables.COSINE[whole + 1] - c) * (f[k] & 255)
+        cosines[if d == 16 { ORDER_16[k] } else { ORDER_10[k] }] = opus.fixed.round(x, 4)
+    }
+    let p = polynomial(cosines, 0, half)
+    let q = polynomial(cosines, 1, half)
+    let a: Vec<i64> = Vec.filled(d, 0)
+    for k in 0..half {
+        let (s, t) = (p[k + 1] + p[k], q[k + 1] - q[k])
+        a[k] = opus.fixed.wrap(0 - t - s)
+        a[d - k - 1] = opus.fixed.wrap(t - s)
+    }
+    let out = into_range(mut a)
+    for i in 0..FIX_TRIES {
+        if steady(out) { break }
+        soften(mut a, 65536 - (2 << i.to_i64()))
+        for k in 0..d { out[k] = opus.fixed.wrap16(opus.fixed.round(a[k], 5)) }
+    }
+    out
+}
+
+/// Pulls the filter's far taps in.
+priv fn soften(mut a: Vec<i64>, by: i64) {
+    let chirp = by
+    for i in 0..a.len() {
+        a[i] = opus.fixed.wrap(opus.fixed.mulww(chirp, a[i]))
+        chirp += opus.fixed.round(chirp * (by - 65536), 16)
+    }
+}
+
+priv fn into_range(mut a: Vec<i64>) -> Vec<i64> {
+    for _ in 0..10 {
+        let most: i64 = 0
+        let at: i64 = 0
+        for k in 0..a.len() {
+            if std.i64.abs(a[k]) > most {
+                most = std.i64.abs(a[k])
+                at = k.to_i64()
+            }
+        }
+        most = opus.fixed.round(most, 5)
+        if most <= 32767 { return [opus.fixed.round(x, 5) for x in a] }
+        most = std.num.min(most, 163838)
+        soften(mut a, 65470 - ((most - 32767) << 14) / (most * (at + 1) >> 2))
+    }
+    let out = [opus.fixed.fit16(opus.fixed.round(x, 5)) for x in a]
+    for k in 0..a.len() { a[k] = out[k] << 5 }
+    out
+}
+
+/// Whether the filter dies out instead of ringing for ever.
+priv fn steady(taps: Vec<i64>) -> bool {
+    let sum: i64 = 0
+    for x in taps { sum += x }
+    if sum >= 4096 { return false }
+    let a = [x << 12 for x in taps]
+    let gain: i64 = 1 << 30
+    for back in 0..a.len() {
+        let k = a.len() - 1 - back
+        if a[k] > NEARLY_ONE || a[k] < 0 - NEARLY_ONE { return false }
+        let r = 0 - (a[k] << 7)
+        let left = (1 << 30) - (r * r >> 32)
+        gain = (gain * left >> 32) << 2
+        if gain < LEAST_INVERSE { return false }
+        if k > 0 && !step_down(mut a, k, r, left) { return false }
+    }
+    true
+}
+
+/// Takes the last of `k + 1` taps out of the filter.
+priv fn step_down(mut a: Vec<i64>, k: u64, r: i64, left: i64) -> bool {
+    let q = 32 - opus.fixed.zeros(left)
+    let scale = opus.fixed.inverse(left, q + 30)
+    for n in 0..(k + 1) / 2 {
+        let (x, y) = (a[n], a[k - n - 1])
+        let u = opus.fixed.round(opus.fixed.fit(x - opus.fixed.round(y * r, 31)) * scale, q)
+        let v = opus.fixed.round(opus.fixed.fit(y - opus.fixed.round(x * r, 31)) * scale, q)
+        if u != opus.fixed.fit(u) || v != opus.fixed.fit(v) { return false }
+        a[n] = u
+        a[k - n - 1] = v
+    }
+    true
+}

@@ -1,0 +1,19 @@
+namespace bloodlink.pick_tests
+
+priv fn video(id: str, seconds: u64, is_live: bool) -> voice.youtube.Video {
+    voice.youtube.Video { id: id.clone(), title: "", author: "", length_ms: seconds * 1000, is_live, views: 0 }
+}
+
+priv fn picked(videos: Vec<voice.youtube.Video>) -> str {
+    if bloodlink.pick.song(videos) is .Some(v) { v.id.clone() } else { "none" }
+}
+
+test "a_song_is_preferred_to_mixes_and_streams" {
+    assert picked([video("live", 0, true), video("mix", 3600, false), video("song", 260, false)]) == "song"
+    assert picked([video("live", 0, true), video("mix", 3600, false)]) == "mix"
+    assert picked([video("live", 0, true)]) == "none"
+}
+
+test "times_read_like_a_clock" {
+    assert bloodlink.pick.clock(0) == "0:00" && bloodlink.pick.clock(65_999) == "1:05" && bloodlink.pick.clock(600_000) == "10:00"
+}

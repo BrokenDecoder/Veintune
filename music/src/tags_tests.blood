@@ -1,0 +1,200 @@
+/// Files made byte by byte, so that each odd corner of a format is there on purpose.
+namespace music.tags_tests
+
+const PICTURE: [u8; 5] = [0xFF, 0xD8, 0xFF, 0xE0, 7]
+
+priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.append_cloned(p) }
+    out
+}
+
+priv fn big(n: u64, bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..bytes {
+        let back = bytes - 1 - i
+        // Bytes beyond a number's eight are 0, or 0xFF for the largest number.
+        out.push(if back < 8 { ((n >> (back * 8)) & 255).to_u8() } else if n == std.u64.MAX { 255 } else { 0 })
+    }
+    out
+}
+
+priv fn little(n: u64, bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..bytes { out.push(((n >> (i * 8)) & 255).to_u8()) }
+    out
+}
+
+priv fn seven(n: u64) -> Vec<u8> { [((n >> 21) & 127).to_u8(), ((n >> 14) & 127).to_u8(), ((n >> 7) & 127).to_u8(), (n & 127).to_u8()] }
+
+priv fn picture() -> Vec<u8> { [PICTURE[0], PICTURE[1], PICTURE[2], PICTURE[3], PICTURE[4]] }
+
+/// What is read from a file with these bytes, and its picture.
+priv fn read(name: str, bytes: Vec<u8>) -> (music.tags.Tags, Vec<u8>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path = "${std.test.TempDir.path(dir)}/$name"
+    std.sys.Fs.write_atomic(path, bytes.slice(0, bytes.len()).view_of())?
+    (music.tags.read(path), music.tags.picture(path))
+}
+
+priv fn frame3(id: str, body: Vec<u8>) -> Vec<u8> { join([text(id), big(body.len(), 4), [0, 0], body.clone()]) }
+
+priv fn id3(version: u8, flags: u8, body: Vec<u8>) -> Vec<u8> { join([text("ID3"), [version, 0, flags], seven(body.len()), body.clone()]) }
+
+/// `count` frames of 128 kbit/s at 44.1 kHz, 417 bytes each.
+priv fn sound(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        out.append_cloned([0xFF, 0xFB, 0x90, 0x00])
+        for _ in 0..413u64 { out.push(0) }
+    }
+    out
+}
+
+test "an MP3 tells title, artist, picture and length" {
+    provide { std.sys.Host } {
+        let title: Vec<u8> = [1, 0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE, 0x41, 0x00]
+        let art = join([[0], text("image/jpeg"), [0, 3, 65, 0], picture()])
+        let tag = id3(3, 0, join([frame3("TIT2", title), frame3("APIC", art), frame3("TPE1", join([[0], text("Bj"), [0xF6], text("rk")])), [0, 0, 0, 0]]))
+        let (t, p) = read("a.mp3", join([tag, sound(100)]))?
+        assert t.title == "😀A"
+        assert t.artist == "Björk"
+        assert t.has_picture && p == picture()
+        assert t.length_ms > 2_590 && t.length_ms < 2_620
+    }
+}
+
+test "version 4 sizes, joined artists and zeros after 0xFF are undone" {
+    provide { std.sys.Host } {
+        let who = join([[3], text("One"), [0], text("Two")])
+        let long: Vec<u8> = [3]
+        for _ in 0..200u64 { long.push(120) }
+        let art = join([[0, 0, 3, 0], [0xFF, 0, 0xD8, 0xFF, 0, 0xE0, 7]])
+        let body = join([text("TIT2"), seven(long.len()), [0, 0], long, text("APIC"), seven(art.len()), [0, 2], art, text("TPE1"), seven(who.len()), [0, 0], who])
+        let (t, p) = read("a.mp3", join([id3(4, 0, body), sound(3)]))?
+        assert t.title.len() == 200
+        assert t.artist == "One, Two"
+        assert p == picture()
+    }
+}
+
+test "a count of frames beats the size of the file" {
+    provide { std.sys.Host } {
+        let b = sound(3)
+        let xing = join([text("Xing"), [0, 0, 0, 1], big(10_000, 4)])
+        for i in 0..xing.len() { b[36 + i] = xing[i] }
+        assert read("a.mp3", b)?.0.length_ms == 261_224
+    }
+}
+
+test "a file without a title goes by its name" {
+    provide { std.sys.Host } {
+        let (t, p) = read("Nina - Blue. Night.mp3", sound(3))?
+        assert t.title == "Blue. Night" && t.artist == "Nina" && !t.has_picture && p.is_empty()
+        assert read("plain.mp3", text("no sound"))?.0 == music.tags.Tags { title: "plain", artist: "", length_ms: 0, has_picture: false }
+    }
+}
+
+priv fn comments(list: Vec<str>) -> Vec<u8> {
+    let out = join([little(1, 4), text("v"), little(list.len(), 4)])
+    for c in list { out.append_cloned(join([little(c.len(), 4), text(c)])) }
+    out
+}
+
+priv fn flac_picture() -> Vec<u8> { join([big(3, 4), big(9, 4), text("image/png"), big(0, 4), big(0, 16), big(5, 4), picture()]) }
+
+test "a FLAC tells title, artists, picture and length" {
+    provide { std.sys.Host } {
+        let info = join([big(0, 10), big((44_100 << 12) | (1 << 9) | (15 << 4), 4), big(441_000, 4), big(0, 16)])
+        let notes = comments(["Title=Song", "ARTIST=One", "artist=Two"])
+        let b = join([text("fLaC"), [0], big(info.len(), 3), info, [4], big(notes.len(), 3), notes, [0x86], big(flac_picture().len(), 3), flac_picture()])
+        let (t, p) = read("a.flac", b)?
+        assert t == music.tags.Tags { title: "Song", artist: "One, Two", length_ms: 10_000, has_picture: true }
+        assert p == picture()
+    }
+}
+
+/// A page with one packet of less than 255 bytes, or the start of a longer one.
+priv fn page(granule: u64, body: Vec<u8>) -> Vec<u8> {
+    let sizes: Vec<u8> = []
+    for _ in 0..body.len() / 255 { sizes.push(255) }
+    if body.len() % 255 != 0 { sizes.push((body.len() % 255).to_u8()) }
+    join([text("OggS"), [0, 0], little(granule, 8), little(7, 4), little(0, 8), [sizes.len().to_u8()], sizes, body.clone()])
+}
+
+test "an Opus file tells title and length across pages" {
+    provide { std.sys.Host } {
+        let head = join([text("OpusHead"), [1, 2], little(312, 2), little(48_000, 4), [0, 0, 0]])
+        let long = "x"
+        for _ in 0..9u64 { long = "$long$long" }
+        let notes = join([text("OpusTags"), comments(["NOTE=$long", "TITLE=Far", "ARTIST=Me"])])
+        let b = join([page(0, head), page(0, notes.slice(0, 510)), page(0, notes.slice(510, notes.len())), page(480_312, [1, 2, 3])])
+        let t = read("a.opus", b)?.0
+        assert t == music.tags.Tags { title: "Far", artist: "Me", length_ms: 10_000, has_picture: false }
+    }
+}
+
+priv fn box(kind: Vec<u8>, body: Vec<u8>) -> Vec<u8> { join([big(body.len() + 8, 4), kind.clone(), body.clone()]) }
+
+priv fn data(v: Vec<u8>) -> Vec<u8> { box(text("data"), join([big(1, 4), big(0, 4), v.clone()])) }
+
+test "an M4A tells title, artist, picture and length" {
+    provide { std.sys.Host } {
+        let list = join([box([0xA9, 110, 97, 109], data(text("Tune"))), box([0xA9, 65, 82, 84], data(text("Her"))), box(text("covr"), data(picture()))])
+        let time = join([big(0, 12), big(1_000, 4), big(65_500, 4), big(0, 80)])
+        let moov = box(text("moov"), join([box(text("mvhd"), time), box(text("udta"), box(text("meta"), join([big(0, 4), box(text("ilst"), list)])))]))
+        let (t, p) = read("a.m4a", join([box(text("ftyp"), text("M4A ")), box(text("mdat"), big(0, 500)), moov]))?
+        assert t == music.tags.Tags { title: "Tune", artist: "Her", length_ms: 65_500, has_picture: true }
+        assert p == picture()
+    }
+}
+
+test "a WAV tells its length" {
+    provide { std.sys.Host } {
+        let form = join([little(1, 2), little(2, 2), little(48_000, 4), little(192_000, 4), little(4, 2), little(16, 2)])
+        let b = join([text("RIFF"), little(0, 4), text("WAVE"), text("fmt "), little(16, 4), form, text("data"), little(96_000, 4), big(0, 96_000)])
+        assert read("a.wav", b)?.0.length_ms == 500
+    }
+}
+
+test "an impossible length is no fault" {
+    provide { std.sys.Host } {
+        let time = box(text("mvhd"), join([[1], big(0, 19), big(1, 4), big(std.u64.MAX, 8), big(0, 80)]))
+        let _ = read("a.m4a", join([box(text("ftyp"), text("M4A ")), box(text("moov"), time)]))?
+        let head = join([[1], text("vorbis"), little(0, 5), little(1, 4)])
+        let _ = read("a.ogg", join([page(0, head), page(std.u64.MAX - 1, [3])]))?
+    }
+}
+
+test "files cut off anywhere give less and never fail" {
+    provide { std.sys.Host } {
+        let art = join([[1], text("image/jpeg"), [0, 3, 65], picture()])
+        let whole = [
+            id3(3, 0x80, join([frame3("TIT2", [1, 0xFF]), frame3("APIC", art)])), id3(4, 0x40, big(std.u64.MAX, 40)), id3(2, 0, join([text("TT2"), big(3, 3), [0, 65, 66]])),
+            join([text("fLaC"), [4], big(400, 3), little(std.u64.MAX >> 32, 4), little(std.u64.MAX, 8)]),
+            join([text("fLaC"), [6], big(60, 3), big(std.u64.MAX, 60)]), join([page(0, text("OpusHead")), page(9, join([text("OpusTags"), big(std.u64.MAX, 20)]))]),
+            join([big(16, 4), text("ftyp"), big(0, 8), big(1, 4), text("moov"), big(std.u64.MAX, 8), big(0, 30)]), join([text("RIFF"), big(0, 4), text("WAVEfmt "), big(std.u64.MAX, 40)]),
+        ]
+        for b in whole { for n in 0..b.len() + 1 { let _ = read("x.mp3", b.slice(0, n))? } }
+    }
+}
+
+test "a folder gives its songs in order, with the picture beside them" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir).replace("\\", "/")
+        std.sys.Fs.create_dir("$root/Album")?
+        for n in ["b.mp3", "A.flac", "notes.txt", "Album/1 ä.mp3", "Album/Cover.JPG"] { std.sys.Fs.write_atomic("$root/$n", picture().view_of())? }
+        let got = music.folder.songs("$root/", || false)?
+        assert got.len() == 3
+        assert got[0].title == "A" && got[1].title == "b" && got[2].title == "1 ä"
+        assert got[0].cover.is_empty() && got[2].cover == "$root/Album/Cover.JPG"
+        assert music.folder.picture(got[2].cover) == picture()
+        assert music.folder.songs(root, || true)?.is_empty()
+        assert (try music.folder.songs("$root/gone", || false)).is_err()
+    }
+}

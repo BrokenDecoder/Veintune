@@ -1,0 +1,112 @@
+namespace voice.tone_tests
+
+const COUNT: u64 = 30
+
+/// A deck with 600 ms of a tone, all of it there.
+priv fn deck() -> voice.deck.Deck {
+    let e = opus.encoder.create(128000)
+    let d = voice.deck.create(0)
+    for f in 0..COUNT {
+        let pcm: Vec<f32> = []
+        for i in f * 960..(f + 1) * 960 {
+            let x = 0.4 * std.f32.sin(i.to_f64().to_f32() * 0.0576)
+            pcm.push(x)
+            pcm.push(x)
+        }
+        d.packets.push(opus.encoder.encode(mut e, pcm))
+    }
+    d.complete = true
+    d
+}
+
+/// Sends everything, and gives the packets.
+priv fn play(mut t: voice.tone.Tone, mut d: voice.deck.Deck) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    while voice.tone.next(mut t, mut d) is .Some(p) {
+        out.push(p)
+        voice.tone.sent(mut t, mut d)
+    }
+    out
+}
+
+/// The loudness of each channel, leaving out the first and the last 100 ms.
+priv fn loudness(packets: Vec<Vec<u8>>) -> (f32, f32) fails { opus.packet.Broken } {
+    let d = opus.decoder.create()
+    let (l, r): (f32, f32) = (0.0, 0.0)
+    for i in 0..packets.len() {
+        let pcm = opus.decoder.decode(mut d, packets[i])?
+        if i < 5 || i + 5 >= packets.len() { continue }
+        for k in 0..pcm.len() / 2 {
+            l += pcm[2 * k] * pcm[2 * k]
+            r += pcm[2 * k + 1] * pcm[2 * k + 1]
+        }
+    }
+    (std.f32.sqrt(l), std.f32.sqrt(r))
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a / b - 1.0) < 0.03 }
+
+test "packets_go_out_untouched_when_nothing_is_on" {
+    let t = voice.tone.plain()
+    voice.tone.set(mut t, voice.tone.Settings {})?
+    let d = deck()
+    assert !voice.tone.is_on(t) && play(mut t, mut d) == d.packets
+}
+
+test "volume_is_heard" {
+    let before = loudness(deck().packets)?.0
+    for percent in [25i64, 60, 150] {
+        let t = voice.tone.plain()
+        voice.tone.set(mut t, voice.tone.Settings { percent })?
+        let d = deck()
+        let out = play(mut t, mut d)
+        let want = sound.volume.factor(percent).to_f64().to_f32() / 10000.0
+        assert out.len() == COUNT && near(loudness(out)?.0 / before, want)
+    }
+}
+
+test "filters_are_heard" {
+    let t = voice.tone.plain()
+    let mix = sound.effects.Mix { left_to_left: 0.5, right_to_right: 0.1 }
+    voice.tone.set(mut t, voice.tone.Settings { filters: sound.chain.Settings { mix: .Some(mix) } })?
+    let d = deck()
+    let (l, r) = loudness(play(mut t, mut d))?
+    assert near(l / r, 5.0)
+}
+
+test "a_packet_waits_until_it_is_sent" {
+    let t = voice.tone.plain()
+    voice.tone.set(mut t, voice.tone.Settings { percent: 50 })?
+    let d = deck()
+    let first = voice.tone.next(mut t, mut d)
+    assert first.is_some() && voice.tone.next(mut t, mut d) == first && voice.tone.holds(t)
+    voice.tone.sent(mut t, mut d)
+    assert voice.tone.next(mut t, mut d) != first
+    voice.tone.jump(mut t)
+    assert !voice.tone.holds(t)
+}
+
+test "the_end_of_an_odd_length_is_filled_up" {
+    let t = voice.tone.plain()
+    voice.tone.set(mut t, voice.tone.Settings { percent: 50 })?
+    let d = deck()
+    // Three packets of 10 ms make one and a half of 20 ms.
+    d.packets = [[0xF4, 0xFF, 0xFE], [0xF4, 0xFF, 0xFE], [0xF4, 0xFF, 0xFE]]
+    d.complete = false
+    voice.tone.next(mut t, mut d)
+    voice.tone.sent(mut t, mut d)
+    // The rest waits for more, and goes out when there is none.
+    assert voice.tone.next(mut t, mut d).is_none()
+    d.complete = true
+    assert voice.tone.holds(t) && voice.tone.next(mut t, mut d).is_some()
+    voice.tone.sent(mut t, mut d)
+    assert !voice.tone.holds(t) && voice.tone.next(mut t, mut d).is_none()
+}
+
+test "a_damaged_packet_becomes_silence" {
+    let t = voice.tone.plain()
+    voice.tone.set(mut t, voice.tone.Settings { percent: 50 })?
+    let d = deck()
+    d.packets = [[0xFD, 1]]
+    assert voice.tone.next(mut t, mut d).is_some()
+}

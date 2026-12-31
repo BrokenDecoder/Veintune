@@ -1,0 +1,10 @@
+namespace bloodlink.supply_tests
+
+test "only_the_song_itself_is_kept" {
+    let pcm: Vec<f32> = [0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
+    assert bloodlink.supply.within(pcm, 0, 0, .None) == pcm
+    assert bloodlink.supply.within(pcm, 0, 1, .None) == [1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
+    assert bloodlink.supply.within(pcm, 0, 9, .None).is_empty()
+    assert bloodlink.supply.within(pcm, 100, 1, .Some(102)) == [0.0, 0.0, 1.0, 1.0]
+    assert bloodlink.supply.within(pcm, 100, 1, .Some(90)).is_empty()
+}

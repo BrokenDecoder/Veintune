@@ -1,0 +1,30 @@
+/// The player's volume, on 16-bit samples. Ported from lavaplayer's PcmVolumeProcessor (Apache-2.0).
+namespace sound.volume
+
+/// The volume that changes nothing, in percent.
+pub const NORMAL: i64 = 100
+/// Up to here the loudness follows a curve; above it grows evenly.
+const CURVE_END: i64 = 150
+const CURVE: f32 = 0.0079
+const CURVE_END_FACTOR: i64 = 24_621
+/// Factors are whole numbers of ten thousandths.
+const UNIT: i64 = 10_000
+const LOWEST: i64 = -32_768
+const HIGHEST: i64 = 32_767
+
+/// The factor for a volume in percent, in ten thousandths.
+pub fn factor(percent: i64) -> i64 {
+    if percent > CURVE_END { return CURVE_END_FACTOR * percent / CURVE_END }
+    let angle = percent.to_f64().to_f32() * CURVE
+    (std.f64.tan(angle.to_f64()).to_f32() * UNIT.to_f64().to_f32()).to_f64().to_i64()
+}
+
+/// Changes the loudness of `pcm`. Upstream's 32-bit product runs over above about 400 percent and
+/// turns loud samples into noise; here they stop at the loudest value.
+pub fn apply(mut pcm: Vec<i16>, percent: i64) {
+    if percent == NORMAL { return }
+    let by = factor(percent)
+    for i in 0..pcm.len() {
+        pcm[i] = std.num.clamp(pcm[i].to_i64() * by / UNIT, LOWEST, HIGHEST).to_i16()
+    }
+}

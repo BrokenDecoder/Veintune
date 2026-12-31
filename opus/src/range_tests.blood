@@ -1,0 +1,49 @@
+namespace opus.range_tests
+
+const TABLE: [u8; 4] = [25, 23, 2, 0]
+
+priv fn walk(mut c: opus.range.Coder, seed: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let x = seed
+    for i in 0..400 {
+        x = (x * 1_103_515_245 + 12_345) % 0x8000_0000
+        let v = x >> 8
+        out.push(match i % 4 {
+            0 => if opus.range.bit(mut c, v % 5 == 0, 1 + i % 7) { 1 } else { 0 },
+            1 => opus.range.symbol(mut c, v % 4, TABLE, 5),
+            2 => opus.range.bits(mut c, v % 512, 9),
+            _ => opus.range.uint(mut c, v % (2 + i * 991), 2 + i * 991),
+        })
+    }
+    out
+}
+
+test "what_is_written_is_read_back" {
+    for seed in 1..40 {
+        let w = opus.range.writer(1275)
+        let sent = walk(mut w, seed)
+        let (used, fine) = (opus.range.tell(w), opus.range.tell_fine(w))
+        let size = (used.to_u64() + 7) / 8 + 1
+        opus.range.shrink(mut w, size)
+        let packet = opus.range.finish(mut w)
+        assert !w.failed
+        assert packet.len() == size
+        let r = opus.range.reader(packet)
+        assert walk(mut r, seed) == sent
+        assert opus.range.tell(r) == used
+        assert opus.range.tell_fine(r) == fine
+    }
+}
+
+test "a_full_packet_is_reported" {
+    let w = opus.range.writer(4)
+    for _ in 0..9 { opus.range.bits(mut w, 200, 8) }
+    opus.range.finish(mut w)
+    assert w.failed
+}
+
+test "signed_shift_and_division_match_c" {
+    let x: i64 = -7
+    assert x >> 1 == -4
+    assert x / 2 == -3
+}

@@ -1,0 +1,24 @@
+/// Choosing what to play from a search.
+namespace bloodlink.pick
+
+/// Songs are rarely shorter or longer than this; what is longer is usually a mix.
+const SHORTEST_MS: u64 = 90_000
+const LONGEST_MS: u64 = 600_000
+
+/// The first result that looks like one song, or else the first that has an end.
+pub fn song(videos: Vec<voice.youtube.Video>) -> Option<voice.youtube.Video> {
+    let fallback: Option<voice.youtube.Video> = .None
+    for v in videos {
+        if v.is_live { continue }
+        if v.length_ms >= SHORTEST_MS && v.length_ms <= LONGEST_MS { return .Some(v.clone()) }
+        if fallback.is_none() { fallback = .Some(v.clone()) }
+    }
+    fallback
+}
+
+/// Milliseconds as `m:ss`.
+pub fn clock(ms: u64) -> str {
+    let s = ms / 1000
+    let rest = s % 60
+    if rest < 10 { "${s / 60}:0$rest" } else { "${s / 60}:$rest" }
+}

@@ -1,0 +1,84 @@
+/// The songs in a folder of this computer.
+namespace music.folder
+
+/// A sound file. `cover` is the path of its picture: itself when the picture is inside, or one beside it.
+@derive(Eq)
+pub struct Sound { pub path: str, pub title: str, pub artist: str, pub length_ms: u64, pub cover: str }
+
+pub const MOST: u64 = 10_000
+const MAX_PICTURE: u64 = 16_777_216
+const DEEPEST: u64 = 16
+const ENDINGS: [str; 9] = ["mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "webm"]
+/// Pictures that are taken for the whole folder, the best first.
+const COVERS: [str; 9] = ["cover.jpg", "folder.jpg", "front.jpg", "cover.png", "folder.png", "front.png", "cover.jpeg", "folder.jpeg", "front.jpeg"]
+
+priv fn is_sound(name: str) -> bool {
+    let e = music.tags.ending(name)
+    for known in ENDINGS { if known == e { return true } }
+    false
+}
+
+/// The path of the picture for a folder with these files, or nothing.
+priv fn cover_of(dir: str, names: Vec<str>) -> str {
+    for wanted in COVERS {
+        for n in names { if std.text.ascii_lower_str(n) == wanted { return "$dir/$n" } }
+    }
+    ""
+}
+
+/// One folder: its sounds go to `out`, and the folders in it are answered.
+priv fn one(dir: str, mut out: Vec<Sound>, is_off: || -> bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by_key(|e| std.text.ascii_lower_str(e.name))
+    let names: Vec<str> = []
+    let inner: Vec<str> = []
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") { continue }
+        match e.kind {
+            .File => names.push(e.name.clone()),
+            .Dir => inner.push("$dir/${e.name}"),
+            // A link could lead back here.
+            .Symlink | .Other => {},
+        }
+    }
+    let beside = cover_of(dir, names)
+    for n in names {
+        if out.len() >= MOST || is_off() { return [] }
+        if !is_sound(n) { continue }
+        let path = "$dir/$n"
+        let t = music.tags.read(path)
+        out.push(Sound { title: t.title, artist: t.artist, length_ms: t.length_ms, cover: if t.has_picture { path.clone() } else { beside.clone() }, path })
+    }
+    inner
+}
+
+/// The songs in `dir` and the folders in it, in the order of their names, `MOST` at the most. A folder inside
+/// that cannot be read is passed over. It stops early once `is_off` says so.
+pub fn songs(dir: str, is_off: || -> bool) -> Vec<Sound> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = dir.replace("\\", "/")
+    while root.ends_with("/") { root = root.strip_suffix("/") ?? "" }
+    let out: Vec<Sound> = []
+    // A drive's own folder keeps its slash.
+    let todo: Vec<(str, u64)> = [(if root.ends_with(":") { "$root/" } else { root }, 0)]
+    let is_first = true
+    loop {
+        let (at, depth) = try { todo.pop()? } catch { std.NotFound { .. } => break }
+        if out.len() >= MOST || is_off() { break }
+        let got = try one(at, mut out, is_off)
+        match got {
+            .Ok(inner) => {
+                if depth < DEEPEST { for i in 0..inner.len() { todo.push((inner[inner.len() - 1 - i].clone(), depth + 1)) } }
+            },
+            .Err(e) => if is_first { fail e.clone() },
+        }
+        is_first = false
+    }
+    out
+}
+
+/// The picture at a path from `Sound.cover`: a picture file, or the one inside a sound file.
+pub fn picture(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    if is_sound(path) { return music.tags.picture(path) }
+    let got = std.sys.Fs.read_regular_bounded(path, MAX_PICTURE) catch { std.sys.IoError { .. } => return [] }
+    got.into_vec()
+}

@@ -1,0 +1,60 @@
+/// Whole-number arithmetic the way SILK defines it: 32-bit results kept in `i64`, so that both
+/// ends of a call get the same speech to the last bit.
+namespace opus.fixed
+
+const MOST_32: i64 = 0x7FFF_FFFF
+const LEAST_32: i64 = -0x8000_0000
+
+/// Keeps the low 32 bits, as a sum that overflows does.
+pub fn wrap(x: i64) -> i64 { ((x + 0x8000_0000) & 0xFFFF_FFFF) - 0x8000_0000 }
+
+pub fn wrap16(x: i64) -> i64 { ((x + 0x8000) & 0xFFFF) - 0x8000 }
+
+pub fn fit(x: i64) -> i64 { std.num.clamp(x, LEAST_32, MOST_32) }
+
+pub fn fit16(x: i64) -> i64 { std.num.clamp(x, -32768, 32767) }
+
+/// `a` times the low 16 bits of `b`, over `2^16`.
+pub fn mulwb(a: i64, b: i64) -> i64 { a * wrap16(b) >> 16 }
+
+pub fn mulww(a: i64, b: i64) -> i64 { a * b >> 16 }
+
+/// Shifts right, to the nearest.
+pub fn round(x: i64, by: i64) -> i64 { x + (1 << by - 1) >> by }
+
+pub fn zeros(x: i64) -> i64 { std.u64.leading_zeros(x.to_u64()).to_i64() - 32 }
+
+priv fn to_scale(x: i64, by: i64) -> i64 {
+    if by < 0 { return fit(x << 0 - by) }
+    if by < 32 { x >> by } else { 0 }
+}
+
+/// About `(a << q) / b`. Neither may be 0.
+pub fn div(a: i64, b: i64, q: i64) -> i64 {
+    let room_a = zeros(std.i64.abs(a)) - 1
+    let room_b = zeros(std.i64.abs(b)) - 1
+    let (na, nb) = (a << room_a, b << room_b)
+    let inverse = (MOST_32 >> 2) / (nb >> 16)
+    let first = mulwb(na, inverse)
+    let rest = wrap(na - wrap((nb * first >> 32) << 3))
+    to_scale(first + mulwb(rest, inverse), 29 + room_a - room_b - q)
+}
+
+/// About `(1 << q) / b`.
+pub fn inverse(b: i64, q: i64) -> i64 {
+    let room = zeros(std.i64.abs(b)) - 1
+    let nb = b << room
+    let first = (MOST_32 >> 2) / (nb >> 16)
+    let miss = wrap(((1 << 29) - mulwb(nb, first)) << 3)
+    to_scale(wrap((first << 16) + mulww(miss, first)), 61 - room - q)
+}
+
+/// `2^(x / 128)`.
+pub fn power(x: i64) -> i64 {
+    if x < 0 { return 0 }
+    if x >= 3967 { return MOST_32 }
+    let whole = 1 << (x >> 7)
+    let part = x & 127
+    let bend = part + mulwb(part * (128 - part), -174)
+    if x < 2048 { whole + (whole * bend >> 7) } else { whole + (whole >> 7) * bend }
+}

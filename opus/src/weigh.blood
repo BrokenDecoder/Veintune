@@ -1,0 +1,329 @@
+/// How the encoder looks at a frame before it writes it: sudden sounds, tone, and which bands need more.
+/// Follows libopus 1.5.2 (celt_encoder.c), for 20 ms of stereo.
+namespace opus.weigh
+
+const BANDS: u64 = 21
+const LM: i64 = 3
+const N: u64 = 960
+const TINY: f32 = 0.000000000000001
+const LEVELS: [i64; 128] = [
+    255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15, 15, 14, 13, 13, 12, 12,
+    12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
+]
+/// What the two choices of `tf_changes` mean for long and short blocks of 20 ms.
+const TF_LONG: [i64; 4] = [0, -2, 0, -3]
+const TF_SHORT: [i64; 4] = [3, 0, 1, -1]
+
+pub fn real(x: i64) -> f32 { x.to_f64().to_f32() }
+
+/// A sound that starts suddenly: whether there is one, how strong, and in which channel.
+@derive(Copy)
+pub struct Sudden { pub short: bool, pub strength: f32, pub channel: u64 }
+
+/// `sound` holds a row of `len` samples for each channel.
+pub fn sudden(sound: Vec<f32>, len: u64) -> Sudden {
+    let most: i64 = 0
+    let channel: u64 = 0
+    for ch in 0..2 {
+        let m = masking(sound, ch * len, len)
+        if m > most {
+            most = m
+            channel = ch
+        }
+    }
+    let over = std.f32.max(0.0, std.f32.sqrt(real(27 * most)) - 42.0)
+    let strength = std.f32.sqrt(std.f32.max(0.0, 0.0069 * std.f32.min(163.0, over) - 0.139))
+    Sudden { short: most > 200, strength, channel }
+}
+
+priv fn masking(sound: Vec<f32>, from: u64, len: u64) -> i64 {
+    let half = len / 2
+    let high: Vec<f32> = Vec.with_capacity(len)
+    let (a, b): (f32, f32) = (0.0, 0.0)
+    for i in 0..len {
+        let x = sound[from + i]
+        let before = a
+        high.push(if i < 12 { 0.0 } else { a + x })
+        a = a - x + 0.5 * b
+        b = x - before
+    }
+    let mean: f32 = 0.0
+    let m: f32 = 0.0
+    let power: Vec<f32> = Vec.with_capacity(half)
+    for i in 0..half {
+        let p = high[2 * i] * high[2 * i] + high[2 * i + 1] * high[2 * i + 1]
+        mean += p
+        m = p + 0.9375 * m
+        power.push(0.0625 * m)
+    }
+    m = 0.0
+    let peak: f32 = 0.0
+    for back in 0..half {
+        let i = half - 1 - back
+        m = power[i] + 0.875 * m
+        power[i] = 0.125 * m
+        peak = std.f32.max(peak, power[i])
+    }
+    mean = std.f32.sqrt(mean * peak * 0.5 * real(half.to_i64()))
+    let norm = real(half.to_i64()) / (TINY + mean)
+    let sum: i64 = 0
+    let i: u64 = 12
+    while i < half - 5 {
+        let at = std.f32.clamp(std.f32.floor(64.0 * norm * (power[i] + TINY)), 0.0, 127.0)
+        sum += LEVELS[at.to_u64()]
+        i += 4
+    }
+    64 * sum * 4 / (6 * (half.to_i64() - 17))
+}
+
+/// Whether the bands got much louder all at once, which the first look can miss.
+pub fn jumped(now: Vec<f32>, before: Vec<f32>) -> bool {
+    let wide: Vec<f32> = [std.f32.max(before[i], before[BANDS + i]) for i in 0..BANDS]
+    for i in 1..BANDS { wide[i] = std.f32.max(wide[i], wide[i - 1] - 1.0) }
+    for back in 1..BANDS {
+        let i = BANDS - 1 - back
+        wide[i] = std.f32.max(wide[i], wide[i + 1] - 1.0)
+    }
+    let sum: f32 = 0.0
+    for ch in 0..2 {
+        for i in 2..BANDS - 1 { sum += std.f32.max(0.0, std.f32.max(0.0, now[ch * BANDS + i]) - std.f32.max(0.0, wide[i])) }
+    }
+    sum / 36.0 > 1.0
+}
+
+/// Which bands stand out. `depth` is how far the loudest is above what can be heard.
+pub struct Bands { pub boosts: Vec<i64>, pub importance: Vec<i64>, pub weight: Vec<i64>, pub bits: i64, pub depth: f32 }
+
+priv fn noise_floor() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..BANDS {
+        let k = (i + 5).to_i64()
+        out.push(0.0625 * real(opus.celt_tables.LOG_WIDTH[i]) + 0.5 - 15.0 - opus.celt_tables.MEANS[i] + 0.0062 * real(k * k))
+    }
+    out
+}
+
+/// How much each band matters when tone is told from noise.
+priv fn weights(loud: Vec<f32>, floor: Vec<f32>, depth: f32) -> Vec<i64> {
+    let own: Vec<f32> = [std.f32.max(loud[i], loud[BANDS + i]) - floor[i] for i in 0..BANDS]
+    let mask = own.clone()
+    for i in 1..BANDS { mask[i] = std.f32.max(mask[i], mask[i - 1] - 2.0) }
+    for back in 1..BANDS {
+        let i = BANDS - 1 - back
+        mask[i] = std.f32.max(mask[i], mask[i + 1] - 3.0)
+    }
+    let out: Vec<i64> = []
+    for i in 0..BANDS {
+        let over = own[i] - std.f32.max(std.f32.max(0.0, depth - 12.0), mask[i])
+        let by = std.num.clamp(0 - std.f32.floor(0.5 + over).to_i64(), 0, 5)
+        out.push(32 >> by)
+    }
+    out
+}
+
+priv fn median(x: Vec<f32>, from: u64, count: u64) -> f32 {
+    let s = x.slice(from, from + count)
+    for i in 1..count {
+        let v = s[i]
+        let at = i
+        while at > 0 && v < s[at - 1] {
+            s[at] = s[at - 1]
+            at -= 1
+        }
+        s[at] = v
+    }
+    s[count / 2]
+}
+
+/// The smooth line under the loudness of one channel.
+priv fn under(e: Vec<f32>, floor: Vec<f32>) -> Vec<f32> {
+    let f: Vec<f32> = [e[0]]
+    let last: u64 = 0
+    for i in 1..BANDS {
+        if e[i] > e[i - 1] + 0.5 { last = i }
+        f.push(std.f32.min(f[i - 1] + 1.5, e[i]))
+    }
+    for back in 0..last {
+        let i = last - 1 - back
+        f[i] = std.f32.min(f[i], std.f32.min(f[i + 1] + 2.0, e[i]))
+    }
+    for i in 2..BANDS - 2 { f[i] = std.f32.max(f[i], median(e, i - 2, 5) - 1.0) }
+    let low = median(e, 0, 3) - 1.0
+    let high = median(e, BANDS - 3, 3) - 1.0
+    for i in 0..2 {
+        f[i] = std.f32.max(f[i], low)
+        f[BANDS - 1 - i] = std.f32.max(f[BANDS - 1 - i], high)
+    }
+    [std.f32.max(f[i], floor[i]) for i in 0..BANDS]
+}
+
+/// `long` is the loudness as one long block sees it.
+pub fn bands(loud: Vec<f32>, long: Vec<f32>, bytes: i64) -> Bands {
+    let floor = noise_floor()
+    let depth: f32 = -31.9
+    for i in 0..2 * BANDS { depth = std.f32.max(depth, loud[i] - floor[i % BANDS]) }
+    let out = Bands { boosts: Vec.filled(BANDS, 0), importance: Vec.filled(BANDS, 13), weight: weights(loud, floor, depth), bits: 0, depth }
+    if bytes < 45 { return out }
+    let l = under(long.slice(0, BANDS), floor)
+    let r = under(long.slice(BANDS, 2 * BANDS), floor)
+    for i in 0..BANDS {
+        let b = std.f32.max(r[i], l[i] - 4.0)
+        let a = std.f32.max(l[i], b - 4.0)
+        let over = 0.5 * (std.f32.max(0.0, loud[i] - a) + std.f32.max(0.0, loud[BANDS + i] - b))
+        out.importance[i] = std.f32.floor(0.5 + 13.0 * std.f32.exp2(std.f32.min(over, 4.0))).to_i64()
+        let want = std.f32.min(4.0, if i < 8 { 2.0 * over } else if i >= 12 { 0.5 * over } else { over })
+        let width = 2 * opus.alloc.width(i) << LM
+        if width > 48 {
+            out.boosts[i] = (want * 8.0).to_i64()
+            out.bits += out.boosts[i] * width
+        } else {
+            out.boosts[i] = (want * real(width) / 6.0).to_i64()
+            out.bits += out.boosts[i] * 48
+        }
+    }
+    out
+}
+
+priv fn length(x: Vec<f32>, size: u64, level: i64, bias: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..size { sum += std.f32.abs(x[i]) }
+    sum + real(level) * bias * sum
+}
+
+/// How far each band would gain from swapping time for frequency, in half steps.
+priv fn swaps(x: Vec<f32>, s: Sudden, short: bool) -> Vec<i64> {
+    let bias = 0.04 * std.f32.max(-0.25, 0.5 - s.strength)
+    let out: Vec<i64> = []
+    for i in 0..BANDS {
+        let size = opus.alloc.width(i).to_u64() << LM.to_u64()
+        let narrow = opus.alloc.width(i) == 1
+        let from = s.channel * N + (opus.celt_tables.BANDS[i] << LM.to_u64())
+        let t = x.slice(from, from + size)
+        let best = length(t, size, if short { LM } else { 0 }, bias)
+        let level: i64 = 0
+        if short && !narrow {
+            let u = t.clone()
+            opus.bands.haar(mut u, 0, size >> 3, 8)
+            let l = length(u, size, LM + 1, bias)
+            if l < best {
+                best = l
+                level = -1
+            }
+        }
+        let steps: u64 = if short || narrow { 3 } else { 4 }
+        for k in 0..steps {
+            opus.bands.haar(mut t, 0, size >> k, 1 << k)
+            let l = length(t, size, if short { LM - k.to_i64() - 1 } else { k.to_i64() + 1 }, bias)
+            if l < best {
+                best = l
+                level = k.to_i64() + 1
+            }
+        }
+        let m = if short { 2 * level } else { -2 * level }
+        if narrow && (m == 0 || m == -2 * LM) { m -= 1 }
+        out.push(m)
+    }
+    out
+}
+
+/// The cheapest row of yes and no for the bands, and what it costs.
+priv fn path(metric: Vec<i64>, importance: Vec<i64>, short: bool, other: u64, lambda: i64) -> (Vec<i64>, i64) {
+    let yes = if short { TF_SHORT[2 * other + 1] } else { TF_LONG[2 * other + 1] }
+    let no = if short { TF_SHORT[2 * other] } else { TF_LONG[2 * other] }
+    let c0 = importance[0] * std.i64.abs(metric[0] - 2 * no)
+    let c1 = importance[0] * std.i64.abs(metric[0] - 2 * yes) + (if short { 0 } else { lambda })
+    let from0: Vec<i64> = [0]
+    let from1: Vec<i64> = [0]
+    for i in 1..BANDS {
+        from0.push(if c0 < c1 + lambda { 0 } else { 1 })
+        from1.push(if c0 + lambda < c1 { 0 } else { 1 })
+        let (n0, n1) = (std.num.min(c0, c1 + lambda), std.num.min(c0 + lambda, c1))
+        c0 = n0 + importance[i] * std.i64.abs(metric[i] - 2 * no)
+        c1 = n1 + importance[i] * std.i64.abs(metric[i] - 2 * yes)
+    }
+    let out: Vec<i64> = Vec.filled(BANDS, 0)
+    out[BANDS - 1] = if c0 < c1 { 0 } else { 1 }
+    for back in 1..BANDS {
+        let i = BANDS - 1 - back
+        out[i] = if out[i + 1] == 1 { from1[i + 1] } else { from0[i + 1] }
+    }
+    (out, std.num.min(c0, c1))
+}
+
+/// Where time is swapped for frequency, and whether the other pair of choices is used.
+pub fn changes(x: Vec<f32>, s: Sudden, short: bool, importance: Vec<i64>, bytes: i64) -> (Vec<i64>, bool) {
+    let metric = swaps(x, s, short)
+    let lambda = std.num.max(80, 20480 / bytes + 2)
+    let (first, cost) = path(metric, importance, short, 0, lambda)
+    if !short { return (first, false) }
+    let (second, other) = path(metric, importance, short, 1, lambda)
+    if other < cost { (second, true) } else { (first, false) }
+}
+
+/// How much noise-like spreading suits the frame. `average` remembers earlier frames.
+pub fn spread(x: Vec<f32>, weight: Vec<i64>, mut average: i64, last: u64) -> u64 {
+    let sum: i64 = 0
+    let count: i64 = 0
+    for ch in 0..2 {
+        for i in 0..BANDS {
+            let size = opus.alloc.width(i) << LM
+            if size <= 8 { continue }
+            let from = ch * N + (opus.celt_tables.BANDS[i] << LM.to_u64())
+            let (a, b, c): (i64, i64, i64) = (0, 0, 0)
+            for k in from..from + size.to_u64() {
+                let p = x[k] * x[k] * real(size)
+                if p < 0.25 { a += 1 }
+                if p < 0.0625 { b += 1 }
+                if p < 0.015625 { c += 1 }
+            }
+            let few = (if 2 * a >= size { 1 } else { 0 }) + (if 2 * b >= size { 1 } else { 0 }) + (if 2 * c >= size { 1 } else { 0 })
+            sum += few * weight[i]
+            count += weight[i]
+        }
+    }
+    average = ((sum << 8) / count + average) >> 1
+    let mark = (3 * average + ((3 - last.to_i64()) << 7) + 66) >> 2
+    if mark < 80 { 3 } else if mark < 256 { 2 } else if mark < 384 { 1 } else { 0 }
+}
+
+/// Whether left and right are cheaper apart than as middle and side.
+pub fn apart(x: Vec<f32>) -> bool {
+    let (lr, ms) = (TINY, TINY)
+    let end = opus.celt_tables.BANDS[13]
+    for k in 0..end << LM.to_u64() {
+        let (l, r) = (x[k], x[N + k])
+        lr += std.f32.abs(l) + std.f32.abs(r)
+        ms += std.f32.abs(l + r) + std.f32.abs(l - r)
+    }
+    let all = real(end.to_i64() << LM + 1)
+    (all + 13.0) * 0.707107 * ms > all * lr
+}
+
+/// How the bits lean towards low or high bands, 0 to 10. `saving` remembers how alike the channels are.
+pub fn trim(x: Vec<f32>, loud: Vec<f32>, intensity: u64, rate: i64, strength: f32, mut saving: f32) -> u64 {
+    let out: f32 = if rate < 64000 { 4.0 } else if rate < 80000 { 4.0 + real((rate - 64000) >> 10) / 16.0 } else { 5.0 }
+    let sum: f32 = 0.0
+    for i in 0..8 { sum += alike(x, i) }
+    sum = std.f32.min(1.0, std.f32.abs(sum / 8.0))
+    let least = sum
+    for i in 8..std.num.max(8, intensity) { least = std.f32.min(least, std.f32.abs(alike(x, i))) }
+    let first = std.f32.log2(1.001 - sum * sum)
+    let second = std.f32.max(0.5 * first, std.f32.log2(1.001 - least * least))
+    out += std.f32.max(-4.0, 0.75 * first)
+    saving = std.f32.min(saving + 0.25, -0.5 * second)
+    let tilt: f32 = 0.0
+    for ch in 0..2 {
+        for i in 0..BANDS - 1 { tilt += loud[ch * BANDS + i] * real(2 + 2 * i.to_i64() - BANDS.to_i64()) }
+    }
+    out -= std.f32.clamp((tilt / 40.0 + 1.0) / 6.0, -2.0, 2.0)
+    out -= 2.0 * strength
+    std.f32.clamp(std.f32.floor(0.5 + out), 0.0, 10.0).to_u64()
+}
+
+priv fn alike(x: Vec<f32>, band: u64) -> f32 {
+    let sum: f32 = 0.0
+    for k in opus.celt_tables.BANDS[band] << LM.to_u64()..opus.celt_tables.BANDS[band + 1] << LM.to_u64() { sum += x[k] * x[N + k] }
+    sum
+}

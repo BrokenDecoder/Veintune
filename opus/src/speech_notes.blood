@@ -1,0 +1,156 @@
+/// What a speech frame says before its sound: how loud, which filter, which pitch, and the pulses (RFC 6716, 4.2.7).
+namespace opus.speech_notes
+
+pub const VOICED: u64 = 2
+pub const TAPS: u64 = 5
+const BLOCK: u64 = 16
+/// Filter steps beyond this are sent in a second number.
+const STEP: i64 = 4
+const MORE_BITS: u64 = 17
+
+/// Whether a frame leans on the one before it.
+pub enum Leans { No, NoScale, Yes }
+
+pub struct Notes {
+    pub kind: u64
+    pub offset: u64
+    pub gains: Vec<i64>
+    pub shape: Vec<i64>
+    pub between: i64
+    pub lag: i64
+    pub contour: u64
+    pub periodicity: u64
+    pub taps: Vec<u64>
+    pub scale: u64
+    pub seed: i64
+}
+
+/// What the next frame needs of this one.
+@derive(Copy)
+pub struct Before { pub kind: u64 = 0, pub lag: i64 = 0 }
+
+/// The size of a frame: thousands of samples in a second, and quarters of 5 ms.
+@derive(Copy)
+pub struct Size { pub khz: u64, pub parts: u64 }
+
+pub fn wide(s: Size) -> bool { s.khz == 16 }
+
+pub fn order(s: Size) -> u64 { if wide(s) { 16 } else { 10 } }
+
+pub fn length(s: Size) -> u64 { s.khz * 5 * s.parts }
+
+priv fn take(mut c: opus.range.Coder, table: [u8]) -> u64 { opus.range.symbol(mut c, 0, table, 8) }
+
+pub fn read(mut c: opus.range.Coder, mut b: Before, s: Size, active: bool, leans: Leans) -> Notes {
+    let first = if active { take(mut c, opus.silk_tables.KIND_ACTIVE) + 2 } else { take(mut c, opus.silk_tables.KIND_QUIET) }
+    let kind = first >> 1
+    let follows = match leans { .Yes => true, _ => false }
+    let gains: Vec<i64> = []
+    if follows {
+        gains.push(take(mut c, opus.silk_tables.GAIN_CHANGE).to_i64())
+    } else {
+        let high = take(mut c, opus.silk_tables.GAIN[8 * kind..8 * kind + 8])
+        gains.push((high * 8 + take(mut c, opus.silk_tables.UNIFORM8)).to_i64())
+    }
+    for _ in 1..s.parts { gains.push(take(mut c, opus.silk_tables.GAIN_CHANGE).to_i64()) }
+    let shape = read_shape(mut c, s, kind)
+    let between: i64 = if s.parts == 4 { take(mut c, opus.silk_tables.BETWEEN).to_i64() } else { 4 }
+    let n = Notes { kind, offset: first & 1, gains, shape, between, lag: 0, contour: 0, periodicity: 0, taps: [], scale: 0, seed: 0 }
+    if kind == VOICED { read_pitch(mut c, mut n, mut b, s, follows, match leans { .No => true, _ => false }) }
+    b.kind = kind
+    n.seed = take(mut c, opus.silk_tables.UNIFORM4).to_i64()
+    n
+}
+
+priv fn read_shape(mut c: opus.range.Coder, s: Size, kind: u64) -> Vec<i64> {
+    let from = 32 * (kind >> 1)
+    let base = if wide(s) { take(mut c, opus.silk_tables.WB_FIRST[from..from + 32]) } else { take(mut c, opus.silk_tables.NB_FIRST[from..from + 32]) }
+    let shape: Vec<i64> = [base.to_i64()]
+    for i in 0..order(s) {
+        let at = 9 * (opus.shape.choice(wide(s), base, i) >> 1)
+        let x = (if wide(s) { take(mut c, opus.silk_tables.WB_REST[at..at + 9]) } else { take(mut c, opus.silk_tables.NB_REST[at..at + 9]) }).to_i64()
+        if x == 0 {
+            x -= take(mut c, opus.silk_tables.BEYOND).to_i64()
+        } else if x == 2 * STEP {
+            x += take(mut c, opus.silk_tables.BEYOND).to_i64()
+        }
+        shape.push(x - STEP)
+    }
+    shape
+}
+
+priv fn read_pitch(mut c: opus.range.Coder, mut n: Notes, mut b: Before, s: Size, follows: bool, scaled: bool) {
+    let change = if follows && b.kind == VOICED { take(mut c, opus.silk_tables.LAG_CHANGE).to_i64() } else { 0 }
+    if change > 0 {
+        n.lag = b.lag + change - 9
+    } else {
+        let high = take(mut c, opus.silk_tables.LAG) * (s.khz >> 1)
+        let low = match s.khz {
+            8 => take(mut c, opus.silk_tables.UNIFORM4),
+            12 => take(mut c, opus.silk_tables.UNIFORM6),
+            _ => take(mut c, opus.silk_tables.UNIFORM8),
+        }
+        n.lag = (high + low).to_i64()
+    }
+    b.lag = n.lag
+    n.contour = if s.khz == 8 {
+        if s.parts == 4 { take(mut c, opus.silk_tables.CONTOUR_NB) } else { take(mut c, opus.silk_tables.CONTOUR_10_NB) }
+    } else {
+        if s.parts == 4 { take(mut c, opus.silk_tables.CONTOUR) } else { take(mut c, opus.silk_tables.CONTOUR_10) }
+    }
+    n.periodicity = take(mut c, opus.silk_tables.LTP_PERIODICITY)
+    let at = (8 << n.periodicity) - 8
+    for _ in 0..s.parts { n.taps.push(take(mut c, opus.silk_tables.LTP_GAIN[at..at + (8 << n.periodicity)])) }
+    if scaled { n.scale = take(mut c, opus.silk_tables.LTP_SCALE) }
+}
+
+/// Splits `sum` pulses over `size` places, half by half.
+priv fn split(mut c: opus.range.Coder, mut out: Vec<i64>, at: u64, size: u64, sum: u64, level: u64) {
+    if sum == 0 { return }
+    if size == 1 {
+        out[at] = sum.to_i64()
+        return
+    }
+    let from = 152 * level + opus.silk_tables.SHELL_AT[sum]
+    let left = take(mut c, opus.silk_tables.SHELL[from..152 * level + 152])
+    let half = size / 2
+    split(mut c, mut out, at, half, left, if level > 0 { level - 1 } else { 0 })
+    split(mut c, mut out, at + half, half, sum - left, if level > 0 { level - 1 } else { 0 })
+}
+
+/// The pulses of one frame, in whole blocks of 16.
+pub fn pulses(mut c: opus.range.Coder, n: Notes, size: u64) -> Vec<i64> {
+    let blocks = (size + BLOCK - 1) / BLOCK
+    let row = 9 * (n.kind >> 1)
+    let rate = 18 * take(mut c, opus.silk_tables.RATE[row..row + 9])
+    let sums: Vec<u64> = []
+    let lows: Vec<u64> = []
+    for _ in 0..blocks {
+        let low: u64 = 0
+        let sum = take(mut c, opus.silk_tables.PULSES[rate..rate + 18])
+        while sum == MORE_BITS {
+            low += 1
+            let from: u64 = if low == 10 { 163 } else { 162 }
+            sum = take(mut c, opus.silk_tables.PULSES[from..180])
+        }
+        sums.push(sum)
+        lows.push(low)
+    }
+    let out: Vec<i64> = Vec.filled(blocks * BLOCK, 0)
+    for i in 0..blocks { split(mut c, mut out, i * BLOCK, BLOCK, sums[i], 3) }
+    for i in 0..blocks {
+        if lows[i] == 0 { continue }
+        for k in i * BLOCK..(i + 1) * BLOCK {
+            for _ in 0..lows[i] { out[k] = out[k] * 2 + take(mut c, opus.silk_tables.LOW_BIT).to_i64() }
+        }
+    }
+    let signs = 7 * (n.offset + 2 * n.kind)
+    for i in 0..blocks {
+        if sums[i] == 0 && lows[i] == 0 { continue }
+        let table: [u8; 2] = [opus.silk_tables.SIGN[signs + std.num.min(sums[i], 6)], 0]
+        for k in i * BLOCK..(i + 1) * BLOCK {
+            if out[k] > 0 && take(mut c, table) == 0 { out[k] = 0 - out[k] }
+        }
+    }
+    out
+}

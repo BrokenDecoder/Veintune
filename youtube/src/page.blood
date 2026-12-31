@@ -1,0 +1,215 @@
+/// Reading what YouTube's own app interface (InnerTube) answers. Ported from youtube-source's
+/// NonMusicClient, StreamingNonMusicClient, TrackFormats and Metadata (MIT).
+namespace youtube.page
+
+/// A video. `length_s` is 0 when it is not known.
+pub struct Video { id: str, title: str, author: str, length_s: u64, is_live: bool, views: u64 }
+
+/// Why something cannot be had.
+/// `passing` means that asking again soon may help.
+pub struct Trouble { why: str, passing: bool = false }
+
+pub fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+/// The value at a dotted path, where a number picks from a list.
+fn at(v: std.json.Value, path: str) -> std.json.Value {
+    walk(v, path.split("."), 0)
+}
+
+/// Goes down without copying; only the value at the end is copied.
+priv fn walk(v: std.json.Value, steps: Vec<str>, i: u64) -> std.json.Value {
+    if i == steps.len() { return v.clone() }
+    let next = if v.is_array() {
+        v.at_view(std.num.parse_u64(steps[i]) catch { std.Malformed { .. } | std.Overflow { .. } => std.u64.MAX })
+    } else {
+        v.get_view(steps[i])
+    }
+    let .Some(x) = next else { return .Null }
+    walk(x, steps, i + 1)
+}
+
+/// The first text found at any of `paths`.
+fn text(v: std.json.Value, paths: [str]) -> Option<str> {
+    for p in paths {
+        if at(v, p).as_str() is .Some(s) && !s.is_empty() { return .Some(s) }
+    }
+    .None
+}
+
+fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(x) { out.push(x.to_owned()) }
+    }
+    out
+}
+
+/// `1:02:03` in seconds; 0 when it is not such a text.
+pub fn seconds(clock: str) -> u64 {
+    let total: u64 = 0
+    for part in clock.replace(".", ":").split(":") {
+        let n = std.num.parse_u64(part) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }
+        if n > 100_000 { return 0 }
+        total = total * 60 + n
+    }
+    total
+}
+
+/// The number in a text such as `1,234 views`.
+priv fn count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 && n < 1_000_000_000_000 { n = n * 10 + (b - 48).to_u64() }
+    }
+    n
+}
+
+/// A video as searches and mixes list it. Live and unplayable ones are left out.
+priv fn listed(v: std.json.Value) -> Option<Video> {
+    if at(v, "lengthText").is_null() || !at(v, "unplayableText").is_null() { return .None }
+    let .Some(id) = text(v, ["videoId"]) else { return .None }
+    .Some(Video {
+        id, title: text(v, ["headline.runs.0.text", "headline.simpleText", "title.runs.0.text", "title.simpleText"]) ?? "Unknown title",
+        author: text(v, ["longBylineText.runs.0.text", "shortBylineText.runs.0.text"]) ?? "Unknown artist",
+        length_s: seconds(text(v, ["lengthText.runs.0.text", "lengthText.simpleText"]) ?? ""), is_live: false,
+        views: count(text(v, ["viewCountText.runs.0.text", "viewCountText.simpleText"]) ?? ""),
+    })
+}
+
+/// The videos a search found.
+pub fn search(v: std.json.Value) -> Vec<Video> {
+    let out: Vec<Video> = []
+    for section in items(at(v, "contents.sectionListRenderer.contents")) {
+        for item in items(at(section, "itemSectionRenderer.contents")) {
+            if listed(at(item, "compactVideoRenderer")) is .Some(x) { out.push(x) }
+        }
+    }
+    out
+}
+
+pub struct List { title: str, videos: Vec<Video>, more: Option<str> }
+
+/// A mix, which YouTube makes up around a video.
+pub fn mix(v: std.json.Value) -> List {
+    let list = at(v, "contents.singleColumnWatchNextResults.playlist.playlist")
+    let videos: Vec<Video> = []
+    for item in items(at(list, "contents")) {
+        if listed(at(item, "playlistPanelVideoRenderer")) is .Some(x) { videos.push(x) }
+    }
+    List { title: text(list, ["title"]) ?? "YouTube mix", videos, more: .None }
+}
+
+/// Removed videos lack `isPlayable`, and blocked ones the author.
+priv fn in_playlist(v: std.json.Value) -> Option<Video> {
+    if at(v, "isPlayable").is_null() || at(v, "shortBylineText").is_null() { return .None }
+    let .Some(id) = text(v, ["videoId"]) else { return .None }
+    .Some(Video {
+        id, title: text(v, ["title.simpleText", "title.runs.0.text"]) ?? "Unknown title",
+        author: text(v, ["shortBylineText.runs.0.text"]) ?? "Unknown artist",
+        length_s: number(at(v, "lengthSeconds")), is_live: false, views: 0,
+    })
+}
+
+/// A number that may be written as a text.
+fn number(v: std.json.Value) -> u64 {
+    if v.as_u64() is .Some(n) { return n }
+    if v.as_str() is .Some(s) { count(s) } else { 0 }
+}
+
+/// One page of a playlist: its first, or one that `more` led to.
+pub fn playlist(v: std.json.Value) -> List fails { Trouble } {
+    for alert in items(at(v, "alerts")) {
+        if at(alert, "alertRenderer.type").as_str() == .Some("ERROR") {
+            fail trouble(text(alert, ["alertRenderer.text.simpleText", "alertRenderer.text.runs.0.text"]) ?? "The playlist cannot be loaded")
+        }
+    }
+    let next = at(v, "continuationContents.playlistVideoListContinuation")
+    let list = if next.is_null() {
+        at(v, "contents.singleColumnBrowseResultsRenderer.tabs.0.tabRenderer.content.sectionListRenderer.contents.0.playlistVideoListRenderer")
+    } else {
+        next
+    }
+    let videos: Vec<Video> = []
+    for item in items(at(list, "contents")) {
+        if in_playlist(at(item, "playlistVideoRenderer")) is .Some(x) { videos.push(x) }
+    }
+    let title = text(v, ["header.playlistHeaderRenderer.title.runs.0.text", "header.pageHeaderRenderer.pageTitle"]) ?? ""
+    List { title, videos, more: text(list, ["continuations.0.nextContinuationData.continuation"]) }
+}
+
+/// Refuses a video that YouTube does not play, with YouTube's reason.
+pub fn check_playable(v: std.json.Value) fails { Trouble } {
+    let status = text(v, ["playabilityStatus.status"]) ?? ""
+    let reason = text(v, [
+        "playabilityStatus.errorScreen.playerErrorMessageRenderer.subreason.simpleText",
+        "playabilityStatus.errorScreen.playerErrorMessageRenderer.subreason.runs.0.text", "playabilityStatus.reason",
+    ])
+    match status {
+        "OK" => {},
+        "" => fail trouble("YouTube did not say whether the video can be played"),
+        "LOGIN_REQUIRED" => fail trouble("This video requires login: ${reason ?? "no reason given"}"),
+        _ => fail trouble(reason ?? "This video is unplayable"),
+    }
+}
+
+/// What a player answer says about its video, whether or not it can be played.
+pub fn video(v: std.json.Value, id: str) -> Video fails { Trouble } {
+    let d = at(v, "videoDetails")
+    if d.is_null() {
+        check_playable(v)?
+        fail trouble("YouTube gave no details of the video")
+    }
+    if text(d, ["videoId"]) != .Some(id.clone()) { fail trouble("YouTube answered with another video") }
+    let is_live = at(d, "isLive").as_bool() ?? false
+    Video {
+        id: id.clone(), title: text(d, ["title"]) ?? "Unknown title", author: text(d, ["author"]) ?? "Unknown artist",
+        length_s: if is_live { 0 } else { number(at(d, "lengthSeconds")) }, is_live, views: number(at(d, "viewCount")),
+    }
+}
+
+/// Where a video's sound is, and how many bytes it has.
+pub struct Sound { url: str, bytes: u64 }
+
+/// Whether the address is one of YouTube's media servers.
+fn is_media(url: str) -> bool {
+    let .Some(rest) = youtube.address.after(url, "https://") else { return false }
+    let host = rest.split("/")[0].clone()
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 { return false }
+    }
+    host.ends_with(".googlevideo.com")
+}
+
+/// The best Opus sound of a video: the original language, uncompressed loudness, highest bitrate.
+pub fn sound(v: std.json.Value) -> Sound fails { Trouble } {
+    check_playable(v)?
+    if at(v, "videoDetails.isLive").as_bool() == .Some(true) { fail trouble("Live streams have no Opus sound") }
+    let formats = items(at(v, "streamingData.adaptiveFormats")).filter { f =>
+        (text(f, ["mimeType"]) ?? "").starts_with("audio/webm") && (text(f, ["mimeType"]) ?? "").contains("opus")
+            && is_media(text(f, ["url"]) ?? "") && number(at(f, "contentLength")) > 0 && (at(f, "audioChannels").as_u64() ?? 2) <= 2
+    }
+    let has_original = formats.filter { f => is_original(f) }.len() > 0
+    let best: Option<std.json.Value> = .None
+    for f in formats {
+        let wanted = if has_original { is_original(f) } else { at(f, "audioTrack.audioIsDefault").as_bool() ?? true }
+        if !wanted { continue }
+        if best is .Some(b) && worth(f) <= worth(b) { continue }
+        best = .Some(f.clone())
+    }
+    let .Some(b) = best else { fail trouble("YouTube offers no Opus sound for this video") }
+    Sound { url: text(b, ["url"]) ?? "", bytes: number(at(b, "contentLength")) }
+}
+
+/// YouTube marks an original only when there are dubbed versions as well.
+priv fn is_original(f: std.json.Value) -> bool {
+    let name = std.text.ascii_lower_str(text(f, ["audioTrack.displayName"]) ?? "")
+    name.contains("original") && !name.contains("descriptive")
+}
+
+/// Orders formats; those with evened-out loudness come last.
+priv fn worth(f: std.json.Value) -> u64 {
+    let plain: u64 = if at(f, "isDrc").as_bool() ?? false { 0 } else { 1_000_000_000 }
+    plain + number(at(f, "bitrate"))
+}

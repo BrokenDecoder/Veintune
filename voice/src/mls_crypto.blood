@@ -1,0 +1,105 @@
+/// The labelled cryptography of MLS 1.0 for cipher suite 2 (RFC 9420 section 5).
+namespace voice.mls_crypto
+
+const PREFIX: str = "MLS 1.0 "
+/// Bytes in a hash and in every secret.
+pub const HASH_LEN: u64 = 32
+/// Bytes in an AES-128 key.
+pub const KEY_LEN: u64 = 16
+/// Bytes in an AES-GCM nonce.
+pub const NONCE_LEN: u64 = 12
+
+/// A label then some content, each with its length in front.
+priv fn labelled(label: str, content: [u8]) -> Vec<u8> {
+    let full = "$PREFIX$label"
+    let out = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut out, std.bytes.of_str(full))
+    voice.codec.push_vec(mut out, content)
+    voice.codec.done(move out)
+}
+
+/// A secret nobody contributed to.
+pub fn zeros() -> Vec<u8> { Vec.filled(HASH_LEN, 0) }
+
+pub fn hash(data: [u8]) -> Vec<u8> { std.crypto.sha256(data).to_vec() }
+
+pub fn mac(key: [u8], data: [u8]) -> Vec<u8> { std.crypto.hmac_sha256(key, data).to_vec() }
+
+/// Names a key package or a proposal by hash. The label is used as given, without the prefix.
+pub fn reference(label: str, value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut out, std.bytes.of_str(label))
+    voice.codec.push_vec(mut out, value)
+    hash(out)
+}
+
+pub fn extract(salt: [u8], ikm: [u8]) -> Vec<u8> { std.crypto.hkdf_sha256_extract(salt, ikm).to_vec() }
+
+/// ExpandWithLabel.
+pub fn expand(secret: [u8], label: str, context: [u8], len: u64) -> Vec<u8> fails { voice.codec.Refused } {
+    let info = std.bytes.Bytes.new()
+    info.push_u16_be(len.to_u16())
+    info.push_bytes(labelled(label, context))
+    std.crypto.hkdf_sha256_expand(secret, info, len) catch {
+        std.crypto.HkdfError.OutputTooLong => fail voice.codec.refused("a derived secret is too long")
+    }
+}
+
+/// DeriveSecret.
+pub fn derive(secret: [u8], label: str) -> Vec<u8> fails { voice.codec.Refused } {
+    expand(secret, label, [], HASH_LEN)?
+}
+
+/// DeriveTreeSecret: a secret for one generation of a ratchet.
+pub fn derive_for(secret: [u8], label: str, generation: u64, len: u64) -> Vec<u8> fails { voice.codec.Refused } {
+    let context = std.bytes.Bytes.new()
+    context.push_u32_be(generation.to_u32())
+    expand(secret, label, context, len)?
+}
+
+/// SignWithLabel.
+pub fn sign(key: voice.p256.KeyPair, label: str, content: [u8]) -> Vec<u8> {
+    voice.p256.sign(key, labelled(label, content))
+}
+
+/// VerifyWithLabel.
+pub fn check(public: [u8], label: str, content: [u8], signature: [u8]) fails { voice.codec.Refused } {
+    if !voice.p256.verify(public, labelled(label, content), signature) {
+        fail voice.codec.Refused { why: "a signature is wrong: $label" }
+    }
+}
+
+/// Fresh random bytes.
+pub fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { voice.codec.Refused } {
+    let got = try std.sys.Random.bytes(n)
+    match move got {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail voice.codec.refused("the system gave no random bytes"),
+    }
+}
+
+/// The key pair a secret stands for.
+pub fn key_pair(secret: [u8]) -> voice.p256.KeyPair fails { voice.codec.Refused } {
+    let made = try voice.hpke.derive_key_pair(secret)
+    let .Ok(pair) = made else { fail voice.codec.refused("no key can be derived") }
+    pair
+}
+
+/// EncryptWithLabel, encoded as the HPKECiphertext structure.
+pub fn seal(public: [u8], label: str, context: [u8], plain: [u8]) -> Vec<u8>
+    needs { std.sys.Random } fails { voice.codec.Refused } {
+    let made = try voice.hpke.seal(public, labelled(label, context), [], plain, random(HASH_LEN)?)
+    let .Ok(sealed) = made else { fail voice.codec.refused("a member's encryption key is not usable") }
+    let out = std.bytes.Bytes.new()
+    voice.codec.push_vec(mut out, sealed.enc)
+    voice.codec.push_vec(mut out, sealed.ciphertext)
+    voice.codec.done(move out)
+}
+
+/// DecryptWithLabel, from the two parts of an HPKECiphertext.
+pub fn open(key: voice.p256.KeyPair, label: str, context: [u8], enc: [u8], ciphertext: [u8]) -> Vec<u8>
+    fails { voice.codec.Refused } {
+    let made = try voice.hpke.open(key, enc, labelled(label, context), [], ciphertext)
+    let .Ok(plain) = made else { fail voice.codec.Refused { why: "a secret cannot be opened: $label" } }
+    plain
+}

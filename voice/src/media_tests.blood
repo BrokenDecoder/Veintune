@@ -1,0 +1,234 @@
+/// Opus timing, and both containers fed whole and byte by byte.
+namespace voice.media_tests
+
+priv fn hex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+test "opus_packets_tell_how_long_they_last" {
+    assert voice.opus.samples(voice.opus.SILENCE) == .Some(960)
+    // Music, 20 ms, stereo: what YouTube sends.
+    assert voice.opus.samples([0xFC, 1, 2]) == .Some(960)
+    // Speech of 60 ms, then two and three frames of music.
+    assert voice.opus.samples([0x18]) == .Some(2880)
+    assert voice.opus.samples([0xFD]) == .Some(1920)
+    assert voice.opus.samples([0xFF, 3]) == .Some(2880)
+    assert voice.opus.samples([0xE0]) == .Some(120)
+    assert voice.opus.samples([]).is_none()
+    assert voice.opus.samples([0xFF]).is_none()
+    assert voice.opus.samples([0xFF, 0]).is_none()
+    // Seven frames of 20 ms pass the 120 ms limit.
+    assert voice.opus.samples([0xFF, 7]).is_none()
+}
+
+/// A header, a segment without a size, a video and an Opus track, then two clusters.
+priv fn sample() -> Vec<u8> fails { std.Malformed } {
+    let out = hex("1A45DFA38442868100")?
+    out.push_bytes(hex("1853806701FFFFFFFFFFFFFF")?)
+    // An element to skip.
+    out.push_bytes(hex("EC83AABBCC")?)
+    out.push_bytes(hex("1654AE6B99")?)
+    out.push_bytes(hex("AE8AD7810186855F5650383F")?.slice(0, 12))
+    out.push_bytes(hex("AE8BD781028686")?)
+    out.push_str("A_OPUS")
+    // Cluster of unknown size: time, a block for each track, and a block in a group.
+    out.push_bytes(hex("1F43B67501FFFFFFFFFFFFFFE78100")?)
+    out.push_bytes(hex("A386810000800909")?)
+    out.push_bytes(hex("A387820000 80FC0102".replace(" ", ""))?)
+    out.push_bytes(hex("A089A187820014 00FC0304".replace(" ", ""))?)
+    out.push_bytes(hex("1F43B67589A387820028 80FC0506".replace(" ", ""))?)
+    out
+}
+
+test "webm_gives_up_only_its_opus_packets" {
+    let want: Vec<Vec<u8>> = [[0xFC, 1, 2], [0xFC, 3, 4], [0xFC, 5, 6]]
+    let whole = voice.webm.create()
+    assert voice.webm.feed(mut whole, sample()?)? == want
+    let bit = voice.webm.create()
+    let got: Vec<Vec<u8>> = []
+    for b in sample()? {
+        for p in voice.webm.feed(mut bit, [b])? { got.push(p.clone()) }
+    }
+    assert got == want
+    assert bit.rx.is_empty()
+}
+
+test "broken_webm_is_refused" {
+    let zero = voice.webm.create()
+    assert (try voice.webm.feed(mut zero, [0, 1, 2])).is_err()
+    let laced = voice.webm.create()
+    let _ = voice.webm.feed(mut laced, sample()?)?
+    assert (try voice.webm.feed(mut laced, hex("A3878200008 2FC0102".replace(" ", ""))?)).is_err()
+    let huge = voice.webm.create()
+    assert (try voice.webm.feed(mut huge, hex("A301000000FFFFFFFF")?)).is_err()
+}
+
+priv fn page(segments: Vec<u8>, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("OggS")
+    for _ in 0..22 { out.push(0) }
+    out.push(segments.len().to_u8())
+    out.push_bytes(segments)
+    out.push_bytes(content)
+    let sum = voice.ogg.checksum(out, 0, out.len())
+    for i in 0..4 { out[22 + i] = ((sum >> (8 * i)) & 255).to_u8() }
+    out
+}
+
+test "ogg_joins_packets_across_pages" {
+    let long: Vec<u8> = Vec.filled(300, 7)
+    let stream = page([10], std.bytes.of_str("OpusHead.."))
+    stream.push_bytes(page([8], std.bytes.of_str("OpusTags")))
+    let first: Vec<u8> = [0xFC, 1]
+    first.push_bytes(long.slice(0, 255))
+    stream.push_bytes(page([2, 255], first))
+    let rest: Vec<u8> = Vec.filled(46, 7)
+    stream.push_bytes(page([45, 1], rest))
+    let whole = voice.ogg.create()
+    let want: Vec<Vec<u8>> = [[0xFC, 1], long, [7]]
+    assert voice.ogg.feed(mut whole, stream)? == want
+    let bit = voice.ogg.create()
+    let got: Vec<Vec<u8>> = []
+    for b in stream {
+        for p in voice.ogg.feed(mut bit, [b])? { got.push(p.clone()) }
+    }
+    assert got == want
+    let other = voice.ogg.create()
+    assert (try voice.ogg.feed(mut other, page([6], std.bytes.of_str("vorbis")))).is_err()
+}
+
+priv fn head(skip: u8, gain: [u8; 2]) -> Vec<u8> {
+    let out = std.bytes.of_str("OpusHead")
+    out.push_bytes([1, 2, skip, 1, 0, 0, 0, 0, gain[0], gain[1], 0])
+    out
+}
+
+/// A packet of 20 ms.
+const PACKET: [u8; 2] = [0xFC, 1]
+
+test "ogg_says_where_the_sound_starts_and_ends_and_how_loud_it_is" {
+    let tags = std.bytes.of_str("OpusTags")
+    tags.push_bytes([1, 0, 0, 0, 120, 2, 0, 0, 0, 3, 0, 0, 0, 97, 61, 98, 20, 0, 0, 0])
+    tags.push_bytes(std.bytes.of_str("r128_track_gain=-512"))
+    let stream = page([19], head(56, [0, 255]))
+    stream.push_bytes(page([tags.len().to_u8()], tags))
+    let last = page([2, 2], [0xFC, 1, 0xFC, 1])
+    // The last page, whose sound ends after 1500 samples.
+    last[5] = 4
+    last[6] = 0xDC
+    last[7] = 5
+    stream.push_bytes(last)
+    let d = voice.deck.create(0)
+    voice.deck.feed(mut d, stream)?
+    assert voice.deck.end(d).is_none()
+    d.complete = true
+    let n = voice.deck.notes(d)
+    // -1 dB from the head, -2 dB from the tag, and 5 dB between the two standards.
+    assert n.skip == 312 && n.gain == -256 - 512 + 1280
+    assert voice.deck.end(d) == .Some(1500)
+    assert voice.deck.lead_in(d, 4).is_empty()
+    voice.deck.advance(mut d)
+    assert voice.deck.lead_in(d, 4) == [PACKET.to_vec()] && voice.deck.end(d) == .Some(1500)
+}
+
+test "webm_says_where_the_sound_starts_and_ends" {
+    let track: Vec<u8> = [0xD7, 0x81, 1, 0x86, 0x86]
+    track.push_str("A_OPUS")
+    track.push_bytes([0x63, 0xA2, 0x93])
+    track.push_bytes(head(56, [0, 0]))
+    let stream: Vec<u8> = [0x1A, 0x45, 0xDF, 0xA3, 0x80, 0xAE, 0x80 | track.len().to_u8()]
+    stream.push_bytes(track)
+    // A block of 20 ms, of which the last 10 ms are padding.
+    stream.push_bytes([0xA0, 0x8F, 0xA1, 0x86, 0x81, 0, 0, 0, 0xFC, 1, 0x75, 0xA2, 0x84, 0x00, 0x98, 0x96, 0x80])
+    let d = voice.deck.create(0)
+    voice.deck.feed(mut d, stream)?
+    d.complete = true
+    assert voice.deck.notes(d).skip == 312 && voice.deck.end(d) == .Some(480)
+}
+
+test "damaged_tags_are_ignored" {
+    let n = voice.opus.Notes {}
+    for bytes in ["OpusTags", "OpusTags\u{ff}\u{ff}\u{ff}\u{ff}", "OpusHead"] {
+        voice.opus.read_tags(mut n, std.bytes.of_str(bytes))
+        voice.opus.read_head(mut n, std.bytes.of_str(bytes))
+    }
+    assert n.gain == 0 && n.skip == 0
+}
+
+test "ogg_goes_on_after_damage" {
+    let stream = page([8], std.bytes.of_str("OpusHead"))
+    stream.push_bytes(page([8], std.bytes.of_str("OpusTags")))
+    stream.push_bytes(page([2], PACKET))
+    let lost = page([2], [0xFC, 9])
+    lost[1] = 0
+    stream.push_bytes(lost)
+    stream.push_bytes(page([2], [0xFC, 3]))
+    let want: Vec<Vec<u8>> = [[0xFC, 1], [0xFC, 3]]
+    let whole = voice.ogg.create()
+    assert voice.ogg.feed(mut whole, stream)? == want
+    let bit = voice.ogg.create()
+    let got: Vec<Vec<u8>> = []
+    for b in stream { got.append_move(voice.ogg.feed(mut bit, [b])?) }
+    assert got == want
+}
+
+test "a_page_with_a_damaged_length_loses_only_itself" {
+    let stream = page([8], std.bytes.of_str("OpusHead"))
+    stream.push_bytes(page([8], std.bytes.of_str("OpusTags")))
+    let want: Vec<Vec<u8>> = [[0xFC, 3], [0xFC, 4]]
+    // One length that reaches past the end of the file, and one into the page after it.
+    for length in [255u64, 40] {
+        let all = stream.clone()
+        let lost = page([2], [0xFC, 9])
+        lost[27] = length.to_u8()
+        if length == 255 { lost[26] = 255 }
+        all.push_bytes(lost)
+        for w in want { all.push_bytes(page([2], w)) }
+        let d = voice.deck.create(0)
+        voice.deck.feed(mut d, all)?
+        voice.deck.finish(mut d)?
+        assert d.packets == want
+    }
+}
+
+const SUM: [u8; 4] = [201, 179, 95, 155]
+
+test "a_good_page_before_other_data_is_kept" {
+    let d = voice.deck.create(0)
+    let stream = page([8], std.bytes.of_str("OpusHead"))
+    stream.push_bytes(page([8], std.bytes.of_str("OpusTags")))
+    let last = page([2], PACKET)
+    // As Python worked it out.
+    assert last.slice(22, 26) == SUM.to_vec()
+    stream.push_bytes(last)
+    stream.push_str("something else, long enough to be a page")
+    voice.deck.feed(mut d, stream)?
+    voice.deck.finish(mut d)?
+    assert d.packets == [PACKET.to_vec()]
+}
+
+test "a_deck_tells_how_much_is_ready" {
+    let d = voice.deck.create(0)
+    assert !voice.deck.holds(mut d, 1)
+    let stream = page([8], std.bytes.of_str("OpusHead"))
+    stream.push_bytes(page([8], std.bytes.of_str("OpusTags")))
+    for _ in 0..3 { stream.push_bytes(page([2], PACKET)) }
+    voice.deck.feed(mut d, stream)?
+    let each = voice.deck.lasts(PACKET) / 48
+    let ready = d.packets.len() * each
+    assert ready > 0 && voice.deck.holds(mut d, ready) && !voice.deck.holds(mut d, ready + 1)
+    voice.deck.advance(mut d)
+    assert !voice.deck.holds(mut d, ready)
+    // Once everything has arrived there is nothing to wait for.
+    voice.deck.finish(mut d)?
+    assert voice.deck.holds(mut d, 60_000)
+}
+
+test "a_file_of_another_kind_is_refused_by_its_first_bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/song.mp3", std.bytes.of_str("ID3 and a lot more"))?
+        std.sys.Fs.write("/short", std.bytes.of_str("Og"))?
+        for path in ["/song.mp3", "/short", "/missing"] { assert (try voice.source.length_of_file(path)).is_err() }
+        assert (try voice.source.check_kind("/song.mp3")).is_err()
+        std.sys.Fs.write("/song.ogg", std.bytes.of_str("OggS and more"))?
+        voice.source.check_kind("/song.ogg")?
+    }
+}

@@ -1,0 +1,551 @@
+/// The shapes of all bands (sections 4.3.4 and 4.3.5): how a band is halved, how two channels share it,
+/// and how an empty one is filled from a lower one. Works on `x`, where the second channel starts at `apart`.
+namespace opus.bands
+
+const BANDS: u64 = 21
+const BIT: i64 = 8
+const HALF_ROOT: f32 = 0.70710678
+const NEAR_NORMAL: f32 = 0.000030517578125
+const QUARTER: i64 = 16384
+const EXP2: [i64; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048]
+const ORDER: [u64; 30] = [1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5]
+const JOIN: [u64; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+const PART: [u64; 16] = [0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F, 0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC, 0xFF]
+
+/// What stays the same for a whole frame, and the working room.
+pub struct Job {
+    /// The two channels' loudness as it was measured. Only for writing.
+    pub loud: Vec<f32>
+    pub seed: u64
+    priv band: u64
+    priv intensity: u64
+    priv spread: u64
+    priv tf: i64
+    priv left: i64
+    priv calm: bool
+    priv norm: Vec<f32>
+    priv low: Vec<f32>
+    priv tmp: Vec<f32>
+    priv y: Vec<i64>
+    priv twice: Vec<f32>
+}
+
+pub fn job(seed: u64) -> Job {
+    Job {
+        loud: Vec.filled(2 * BANDS, 0.0), seed, band: 0, intensity: 0, spread: 0, tf: 0, left: 0, calm: false,
+        norm: Vec.filled(1600, 0.0), low: Vec.filled(176, 0.0), tmp: Vec.filled(176, 0.0), y: Vec.filled(176, 0), twice: Vec.filled(176, 0.0),
+    }
+}
+
+pub fn random(seed: u64) -> u64 { (1664525 * seed + 1013904223) & 0xFFFF_FFFF }
+
+priv fn mul16(a: i64, b: i64) -> i64 { (16384 + a * b) >> 15 }
+
+/// A cosine that every decoder computes alike.
+priv fn cosine(x: i64) -> i64 {
+    let s = (4096 + x * x) >> 13
+    1 + (32767 - s) + mul16(s, -7651 + mul16(s, 8277 + mul16(-626, s)))
+}
+
+priv fn log_tan(s: i64, c: i64) -> i64 {
+    let ls = opus.range.ilog(s.to_u64()).to_i64()
+    let lc = opus.range.ilog(c.to_u64()).to_i64()
+    let cc = c << (15 - lc)
+    let ss = s << (15 - ls)
+    (ls - lc) * 2048 + mul16(ss, mul16(ss, -2597) + 7932) - mul16(cc, mul16(cc, -2597) + 7932)
+}
+
+priv fn root(x: u64) -> u64 {
+    let r = std.f64.sqrt(x.to_f64()).to_u64()
+    if r * r > x { r - 1 } else if (r + 1) * (r + 1) <= x { r + 1 } else { r }
+}
+
+/// Swaps time for frequency between neighbours.
+pub fn haar(mut x: Vec<f32>, at: u64, size: u64, stride: u64) {
+    for i in 0..stride {
+        for j in 0..size >> 1 {
+            let p = at + stride * 2 * j + i
+            let a = HALF_ROOT * x[p]
+            let b = HALF_ROOT * x[p + stride]
+            x[p] = a + b
+            x[p + stride] = a - b
+        }
+    }
+}
+
+priv fn gather(mut x: Vec<f32>, at: u64, size: u64, stride: u64, ordered: bool, mut tmp: Vec<f32>) {
+    for i in 0..stride {
+        let to = if ordered { ORDER[stride - 2 + i] } else { i }
+        for j in 0..size { tmp[to * size + j] = x[at + j * stride + i] }
+    }
+    for j in 0..size * stride { x[at + j] = tmp[j] }
+}
+
+priv fn scatter(mut x: Vec<f32>, at: u64, size: u64, stride: u64, ordered: bool, mut tmp: Vec<f32>) {
+    for i in 0..stride {
+        let from = if ordered { ORDER[stride - 2 + i] } else { i }
+        for j in 0..size { tmp[j * stride + i] = x[at + from * size + j] }
+    }
+    for j in 0..size * stride { x[at + j] = tmp[j] }
+}
+
+@derive(Copy)
+struct Angle { flipped: bool, mid: i64, side: i64, delta: i64, theta: i64, cost: i64, bits: i64, fill: u64 }
+
+/// How a piece is halved: its size, bits, blocks (now and before), depth and what may be filled.
+@derive(Copy)
+struct Piece { at: u64, size: u64, bits: i64, blocks: u64, blocks_before: u64, lm: i64, fill: u64 }
+
+priv fn steps_for(size: u64, bits: i64, offset: i64, cap: i64, stereo: bool) -> i64 {
+    let n2 = 2 * size.to_i64() - 1 - (if stereo && size == 2 { 1 } else { 0 })
+    let q = std.num.min(std.num.min(bits - cap - 32, (bits + n2 * offset) / n2), 64)
+    if q < 4 { return 1 }
+    ((EXP2[(q & 7).to_u64()] >> (14 - (q >> 3))) + 1) >> 1 << 1
+}
+
+/// The angle between two halves as the encoder measures it.
+priv fn measure(x: Vec<f32>, a: u64, b: u64, size: u64, stereo: bool) -> i64 {
+    let mid: f32 = 1e-15
+    let side: f32 = 1e-15
+    for j in 0..size {
+        let m = if stereo { 0.5 * x[a + j] + 0.5 * x[b + j] } else { x[a + j] }
+        let s = if stereo { 0.5 * x[a + j] - 0.5 * x[b + j] } else { x[b + j] }
+        mid += m * m
+        side += s * s
+    }
+    std.f32.floor(0.5 + 16384.0 * 0.63662 * std.f32.atan2(std.f32.sqrt(side), std.f32.sqrt(mid))).to_i64()
+}
+
+priv fn share(j: Job, mut x: Vec<f32>, a: u64, b: u64, size: u64) {
+    let l = j.loud[j.band]
+    let r = j.loud[j.band + BANDS]
+    let norm = 1e-15 + std.f32.sqrt(1e-15 + l * l + r * r)
+    for k in 0..size { x[a + k] = l / norm * x[a + k] + r / norm * x[b + k] }
+}
+
+/// Reads or writes the angle, by the chances that fit its kind.
+priv fn angle_code(mut c: opus.range.Coder, theta: i64, qn: i64, size: u64, blocks_before: u64, stereo: bool) -> i64 {
+    let want = theta.to_u64()
+    let q = qn.to_u64()
+    if stereo && size > 2 {
+        let half = q / 2
+        let of = 3 * (half + 1) + half
+        let v = want
+        if !c.writes {
+            let f = opus.range.peek(mut c, of)
+            v = if f < (half + 1) * 3 { f / 3 } else { half + 1 + (f - (half + 1) * 3) }
+        }
+        let low = if v <= half { 3 * v } else { v - 1 - half + (half + 1) * 3 }
+        let high = if v <= half { 3 * (v + 1) } else { v - half + (half + 1) * 3 }
+        if c.writes { opus.range.encode(mut c, low, high, of) } else { opus.range.took(mut c, low, high, of) }
+        return v.to_i64()
+    }
+    if blocks_before > 1 || stereo { return opus.range.uint(mut c, want, q + 1).to_i64() }
+    let half = q >> 1
+    let of = (half + 1) * (half + 1)
+    let v = want
+    if !c.writes {
+        let f = opus.range.peek(mut c, of)
+        v = if f < half * (half + 1) >> 1 { (root(8 * f + 1) - 1) >> 1 } else { (2 * (q + 1) - root(8 * (of - f - 1) + 1)) >> 1 }
+    }
+    let size_of = if v <= half { v + 1 } else { q + 1 - v }
+    let low = if v <= half { v * (v + 1) >> 1 } else { of - ((q + 1 - v) * (q + 2 - v) >> 1) }
+    if c.writes { opus.range.encode(mut c, low, low + size_of, of) } else { opus.range.took(mut c, low, low + size_of, of) }
+    v.to_i64()
+}
+
+/// Rounds the angle; a lone side that would get no bits is not worth its noise.
+priv fn rounded(j: Job, measured: i64, qn: i64, size: u64, bits: i64, stereo: bool) -> i64 {
+    let t = (measured * qn + 8192) >> 14
+    if stereo || !j.calm || t <= 0 || t >= qn { return t }
+    let whole = t * QUARTER / qn
+    let delta = mul16((size.to_i64() - 1) << 7, log_tan(cosine(QUARTER - whole), cosine(whole)))
+    if delta > bits { qn } else if delta < 0 - bits { 0 } else { t }
+}
+
+priv fn angle(mut c: opus.range.Coder, mut j: Job, mut x: Vec<f32>, b_at: u64, p: Piece, stereo: bool) -> Angle {
+    let cap = opus.celt_tables.LOG_WIDTH[j.band] + p.lm * 8
+    let offset = (cap >> 1) - (if stereo && p.size == 2 { 16 } else { 4 })
+    let qn = if stereo && j.band >= j.intensity { 1 } else { steps_for(p.size, p.bits, offset, cap, stereo) }
+    let theta = if c.writes { measure(x, p.at, b_at, p.size, stereo) } else { 0 }
+    let tell = opus.range.tell_fine(c)
+    let flipped = false
+    if qn != 1 {
+        if c.writes { theta = rounded(j, theta, qn, p.size, p.bits, stereo) }
+        theta = angle_code(mut c, theta, qn, p.size, p.blocks_before, stereo) * QUARTER / qn
+        if c.writes && stereo {
+            if theta == 0 { share(j, mut x, p.at, b_at, p.size) } else { mid_side(mut x, p.at, b_at, p.size) }
+        }
+    } else if stereo {
+        if c.writes {
+            flipped = theta > 8192
+            if flipped { for k in 0..p.size { x[b_at + k] = 0.0 - x[b_at + k] } }
+            share(j, mut x, p.at, b_at, p.size)
+        }
+        flipped = p.bits > 16 && j.left > 16 && opus.range.bit(mut c, flipped, 2)
+        theta = 0
+    }
+    let cost = opus.range.tell_fine(c) - tell
+    let all = (1 << p.blocks) - 1
+    let rest = Angle { flipped, mid: 32767, side: 0, delta: -16384, theta, cost, bits: p.bits - cost, fill: p.fill & all }
+    if theta == 0 { return rest }
+    if theta == QUARTER { return Angle { mid: 0, side: 32767, delta: 16384, fill: p.fill & all << p.blocks, ..rest } }
+    let mid = cosine(theta)
+    let side = cosine(QUARTER - theta)
+    Angle { mid, side, delta: mul16((p.size.to_i64() - 1) << 7, log_tan(side, mid)), fill: p.fill, ..rest }
+}
+
+priv fn mid_side(mut x: Vec<f32>, a: u64, b: u64, size: u64) {
+    for k in 0..size {
+        let l = HALF_ROOT * x[a + k]
+        let r = HALF_ROOT * x[b + k]
+        x[a + k] = l + r
+        x[b + k] = r - l
+    }
+}
+
+priv fn cache_at(j: Job, lm: i64) -> u64 { opus.celt_tables.CACHE_INDEX[(lm + 1).to_u64() * BANDS + j.band].to_u64() }
+
+priv fn cost_of(cache: u64, q: u64) -> i64 { if q == 0 { 0 } else { opus.celt_tables.CACHE_BITS[cache + q].to_i64() + 1 } }
+
+/// The most pulses, in steps, that `bits` can pay for.
+priv fn affordable(cache: u64, bits: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = opus.celt_tables.CACHE_BITS[cache].to_u64()
+    let want = bits - 1
+    for _ in 0..6 {
+        let mid = (lo + hi + 1) >> 1
+        if opus.celt_tables.CACHE_BITS[cache + mid].to_i64() >= want { hi = mid } else { lo = mid }
+    }
+    let under = if lo == 0 { -1 } else { opus.celt_tables.CACHE_BITS[cache + lo].to_i64() }
+    if want - under <= opus.celt_tables.CACHE_BITS[cache + hi].to_i64() - want { lo } else { hi }
+}
+
+priv fn noise(mut j: Job, mut x: Vec<f32>, p: Piece, low: Option<u64>, gain: f32) -> u64 {
+    let all = (1 << p.blocks) - 1
+    let fill = p.fill & all
+    if fill == 0 {
+        for k in p.at..p.at + p.size { x[k] = 0.0 }
+        return 0
+    }
+    for k in 0..p.size {
+        j.seed = random(j.seed)
+        x[p.at + k] = match low {
+            .Some(from) => j.low[from + k] + (if j.seed & 0x8000 != 0 { 0.00390625 } else { -0.00390625 }),
+            .None => signed12(j.seed),
+        }
+    }
+    opus.pulses.level(mut x, p.at, p.size, gain)
+    if low.is_some() { fill } else { all }
+}
+
+pub fn signed12(seed: u64) -> f32 {
+    let top = (seed >> 20).to_i64()
+    (if top >= 2048 { top - 4096 } else { top }).to_f64().to_f32()
+}
+
+/// One stretch of a band in one channel. `low` is where the shape to fill from starts.
+priv fn part(mut c: opus.range.Coder, mut j: Job, mut x: Vec<f32>, p: Piece, low: Option<u64>, gain: f32) -> u64 {
+    let cache = cache_at(j, p.lm)
+    let most = opus.celt_tables.CACHE_BITS[cache].to_u64()
+    if p.lm != -1 && p.bits > opus.celt_tables.CACHE_BITS[cache + most].to_i64() + 12 && p.size > 2 {
+        return halved(mut c, mut j, mut x, p, low, gain)
+    }
+    let q = affordable(cache, p.bits)
+    let cost = cost_of(cache, q)
+    j.left -= cost
+    while j.left < 0 && q > 0 {
+        j.left += cost
+        q -= 1
+        cost = cost_of(cache, q)
+        j.left -= cost
+    }
+    if q == 0 { return if c.writes { 0 } else { noise(mut j, mut x, p, low, gain) } }
+    let count = if q < 8 { q } else { (8 + (q & 7)) << ((q >> 3) - 1) }
+    let shape = opus.pulses.Shape { size: p.size, count, blocks: p.blocks, spread: j.spread }
+    if c.writes { opus.pulses.write(mut c, mut x, p.at, shape, mut j.y, mut j.twice) } else { opus.pulses.read(mut c, mut x, p.at, shape, gain, mut j.y) }
+}
+
+priv fn halved(mut c: opus.range.Coder, mut j: Job, mut x: Vec<f32>, p: Piece, low: Option<u64>, gain: f32) -> u64 {
+    let size = p.size >> 1
+    let lm = p.lm - 1
+    let fill = if p.blocks == 1 { (p.fill & 1) | p.fill << 1 } else { p.fill }
+    let blocks = (p.blocks + 1) >> 1
+    let first = Piece { at: p.at, size, bits: p.bits, blocks, blocks_before: p.blocks, lm, fill }
+    let a = angle(mut c, mut j, mut x, p.at + size, first, false)
+    let delta = a.delta
+    if p.blocks > 1 && a.theta & 0x3FFF != 0 {
+        delta = if a.theta > 8192 { delta - (delta >> (4 - lm)) } else { std.num.min(0, delta + (size.to_i64() * 8 >> (5 - lm))) }
+    }
+    let mid_bits = std.num.max(0, std.num.min(a.bits, (a.bits - delta) / 2))
+    let side_bits = a.bits - mid_bits
+    j.left -= a.cost
+    let mid = Piece { bits: mid_bits, fill: a.fill, ..first }
+    let side = Piece { at: p.at + size, bits: side_bits, fill: a.fill >> blocks, ..first }
+    let side_low = low.map { move from => from + size }
+    let mid_gain = gain * a.mid.to_f64().to_f32() * NEAR_NORMAL
+    let side_gain = gain * a.side.to_f64().to_f32() * NEAR_NORMAL
+    let before = j.left
+    let shift = p.blocks >> 1
+    if mid_bits >= side_bits {
+        let got = part(mut c, mut j, mut x, mid, low, mid_gain)
+        let spare = mid_bits - (before - j.left)
+        let more = if spare > 24 && a.theta != 0 { spare - 24 } else { 0 }
+        return got | part(mut c, mut j, mut x, Piece { bits: side_bits + more, ..side }, side_low, side_gain) << shift
+    }
+    let got = part(mut c, mut j, mut x, side, side_low, side_gain) << shift
+    let spare = side_bits - (before - j.left)
+    let more = if spare > 24 && a.theta != QUARTER { spare - 24 } else { 0 }
+    got | part(mut c, mut j, mut x, Piece { bits: mid_bits + more, ..mid }, low, mid_gain)
+}
+
+priv fn single(mut c: opus.range.Coder, mut j: Job, mut x: Vec<f32>, at: u64) {
+    let down = c.writes && x[at] < 0.0
+    if j.left >= BIT {
+        down = opus.range.bits(mut c, if down { 1 } else { 0 }, 1) == 1
+        j.left -= BIT
+    } else {
+        down = false
+    }
+    if !c.writes { x[at] = if down { -1.0 } else { 1.0 } }
+}
+
+/// One band of one channel. `low` and `keep` are places in `j.norm`.
+priv fn band(mut c: opus.range.Coder, mut j: Job, mut x: Vec<f32>, p: Piece, low: Option<u64>, keep: Option<u64>, gain: f32) -> u64 {
+    if p.size == 1 {
+        single(mut c, mut j, mut x, p.at)
+        if keep is .Some(to) { j.norm[to] = x[p.at] }
+        return 1
+    }
+    let low_at: Option<u64> = .None
+    if low is .Some(from) {
+        for k in 0..p.size { j.low[k] = j.norm[from + k] }
+        low_at = .Some(0)
+    }
+    let long = p.blocks == 1
+    let joined: u64 = if j.tf > 0 { j.tf.to_u64() } else { 0 }
+    let fill = p.fill
+    for k in 0..joined {
+        if c.writes { haar(mut x, p.at, p.size >> k, 1 << k) }
+        if low_at.is_some() { haar(mut j.low, 0, p.size >> k, 1 << k) }
+        fill = JOIN[fill & 15] | JOIN[fill >> 4] << 2
+    }
+    let blocks = p.blocks >> joined
+    let each = p.size / p.blocks << joined
+    let tf = j.tf
+    let divided: u64 = 0
+    while each & 1 == 0 && tf < 0 {
+        if c.writes { haar(mut x, p.at, each, blocks) }
+        if low_at.is_some() { haar(mut j.low, 0, each, blocks) }
+        fill = fill | fill << blocks
+        blocks = blocks << 1
+        each = each >> 1
+        divided += 1
+        tf += 1
+    }
+    if blocks > 1 {
+        if c.writes { gather(mut x, p.at, each >> joined, blocks << joined, long, mut j.tmp) }
+        if low_at.is_some() { gather(mut j.low, 0, each >> joined, blocks << joined, long, mut j.tmp) }
+    }
+    let got = part(mut c, mut j, mut x, Piece { blocks, fill, ..p }, low_at, gain)
+    if c.writes { return got }
+    if blocks > 1 { scatter(mut x, p.at, each >> joined, blocks << joined, long, mut j.tmp) }
+    for _ in 0..divided {
+        blocks = blocks >> 1
+        each = each << 1
+        got = got | got >> blocks
+        haar(mut x, p.at, each, blocks)
+    }
+    for k in 0..joined {
+        got = PART[got]
+        haar(mut x, p.at, p.size >> k, 1 << k)
+    }
+    if keep is .Some(to) {
+        let n = std.f32.sqrt(p.size.to_f64().to_f32())
+        for k in 0..p.size { j.norm[to + k] = n * x[p.at + k] }
+    }
+    got & (1 << p.blocks) - 1
+}
+
+/// Turns mid and side back into left and right.
+priv fn merge(mut x: Vec<f32>, a: u64, b: u64, mid: f32, size: u64) {
+    let xp: f32 = 0.0
+    let side: f32 = 0.0
+    for k in 0..size {
+        xp += x[a + k] * x[b + k]
+        side += x[b + k] * x[b + k]
+    }
+    xp = xp * mid
+    let el = mid * mid + side - 2.0 * xp
+    let er = mid * mid + side + 2.0 * xp
+    if er < 0.0006 || el < 0.0006 {
+        for k in 0..size { x[b + k] = x[a + k] }
+        return
+    }
+    let gl = 1.0 / std.f32.sqrt(el)
+    let gr = 1.0 / std.f32.sqrt(er)
+    for k in 0..size {
+        let l = mid * x[a + k]
+        let r = x[b + k]
+        x[a + k] = gl * (l - r)
+        x[b + k] = gr * (l + r)
+    }
+}
+
+/// Two values in two channels: the side is the mid turned by a quarter.
+priv fn pair(mut c: opus.range.Coder, mut j: Job, mut x: Vec<f32>, b_at: u64, p: Piece, a: Angle, low: Option<u64>, keep: Option<u64>) -> u64 {
+    let side_bits: i64 = if a.theta != 0 && a.theta != QUARTER { BIT } else { 0 }
+    j.left -= a.cost + side_bits
+    let (from, to) = if a.theta > 8192 { (b_at, p.at) } else { (p.at, b_at) }
+    let down = false
+    if side_bits > 0 {
+        let want = c.writes && x[from] * x[to + 1] - x[from + 1] * x[to] < 0.0
+        down = opus.range.bits(mut c, if want { 1 } else { 0 }, 1) == 1
+    }
+    let got = band(mut c, mut j, mut x, Piece { at: from, bits: a.bits - side_bits, ..p }, low, keep, 1.0)
+    if c.writes { return got }
+    let sign: f32 = if down { -1.0 } else { 1.0 }
+    x[to] = 0.0 - sign * x[from + 1]
+    x[to + 1] = sign * x[from]
+    let mid = a.mid.to_f64().to_f32() * NEAR_NORMAL
+    let side = a.side.to_f64().to_f32() * NEAR_NORMAL
+    for k in 0..2 {
+        let l = mid * x[p.at + k]
+        let r = side * x[b_at + k]
+        x[p.at + k] = l - r
+        x[b_at + k] = l + r
+    }
+    got
+}
+
+priv fn both(mut c: opus.range.Coder, mut j: Job, mut x: Vec<f32>, b_at: u64, p: Piece, low: Option<u64>, keep: Option<u64>) -> u64 {
+    if p.size == 1 {
+        single(mut c, mut j, mut x, p.at)
+        single(mut c, mut j, mut x, b_at)
+        if keep is .Some(to) { j.norm[to] = x[p.at] }
+        return 1
+    }
+    let a = angle(mut c, mut j, mut x, b_at, p, true)
+    let got: u64 = 0
+    if p.size == 2 {
+        got = pair(mut c, mut j, mut x, b_at, p, a, low, keep)
+    } else {
+        let mid_bits = std.num.max(0, std.num.min(a.bits, (a.bits - a.delta) / 2))
+        let side_bits = a.bits - mid_bits
+        j.left -= a.cost
+        let side_gain = a.side.to_f64().to_f32() * NEAR_NORMAL
+        let mid = Piece { bits: mid_bits, fill: a.fill, ..p }
+        let side = Piece { at: b_at, bits: side_bits, fill: a.fill >> p.blocks, ..p }
+        let before = j.left
+        if mid_bits >= side_bits {
+            got = band(mut c, mut j, mut x, mid, low, keep, 1.0)
+            let spare = mid_bits - (before - j.left)
+            let more = if spare > 24 && a.theta != 0 { spare - 24 } else { 0 }
+            got = got | band(mut c, mut j, mut x, Piece { bits: side_bits + more, ..side }, .None, .None, side_gain)
+        } else {
+            got = band(mut c, mut j, mut x, side, .None, .None, side_gain)
+            let spare = side_bits - (before - j.left)
+            let more = if spare > 24 && a.theta != QUARTER { spare - 24 } else { 0 }
+            got = got | band(mut c, mut j, mut x, Piece { bits: mid_bits + more, ..mid }, low, keep, 1.0)
+        }
+        if !c.writes { merge(mut x, p.at, b_at, a.mid.to_f64().to_f32() * NEAR_NORMAL, p.size) }
+    }
+    if a.flipped && !c.writes { for k in 0..p.size { x[b_at + k] = 0.0 - x[b_at + k] } }
+    got
+}
+
+pub struct Frame {
+    pub start: u64
+    pub end: u64
+    pub channels: u64
+    pub lm: u64
+    pub short: bool
+    pub spread: u64
+    /// All bits of the packet, in eighths.
+    pub total: i64
+    /// For each band, how it swaps time for frequency.
+    pub tf: Vec<i64>
+}
+
+/// Reads or writes the shapes of all bands. Gives which short blocks of each band and channel got pulses.
+pub fn all(mut c: opus.range.Coder, mut j: Job, mut x: Vec<f32>, apart: u64, f: Frame, plan: opus.alloc.Plan) -> Vec<u64> {
+    let edges = opus.celt_tables.BANDS
+    let m: u64 = 1 << f.lm
+    let blocks = if f.short { m } else { 1 }
+    let zero = m * edges[f.start]
+    let second = m * edges[BANDS - 1] - zero
+    let masks: Vec<u64> = Vec.filled(2 * BANDS, 0)
+    let stereo = f.channels == 2
+    let dual = plan.dual
+    let balance = plan.balance
+    let low_band: u64 = 0
+    let fresh = true
+    j.spread = f.spread
+    j.intensity = plan.intensity
+    j.calm = blocks > 1
+    for i in f.start..f.end {
+        let at = m * edges[i]
+        let size = m * edges[i + 1] - at
+        let tell = opus.range.tell_fine(c)
+        if i != f.start { balance -= tell }
+        let left = f.total - tell - 1
+        j.band = i
+        j.left = left
+        j.tf = f.tf[i]
+        let bits: i64 = 0
+        if i < plan.coded {
+            let each = balance / std.num.min(3, (plan.coded - i).to_i64())
+            bits = std.num.max(0, std.num.min(16383, std.num.min(left + 1, plan.shape[i] + each)))
+        }
+        if !c.writes && (at >= size + m * edges[f.start] || i == f.start + 1) && (fresh || low_band == 0) { low_band = i }
+        if i == f.start + 1 && !c.writes { fold_hybrid(mut j, m, f.start, second, dual) }
+        let low: Option<u64> = .None
+        let all_blocks = (1 << blocks) - 1
+        let (fx, fy) = (all_blocks, all_blocks)
+        if low_band != 0 && (f.spread != opus.pulses.SPREAD_AGGRESSIVE || blocks > 1 || j.tf < 0) {
+            let from = m * edges[low_band]
+            let start = if from >= zero + size { from - zero - size } else { 0 }
+            low = .Some(start)
+            let first = low_band - 1
+            while m * edges[first] > start + zero { first -= 1 }
+            fx = 0
+            fy = 0
+            for b in first..i {
+                if b >= low_band && m * edges[b] >= start + zero + size { break }
+                fx = fx | masks[b]
+                fy = fy | masks[b + BANDS * (f.channels - 1)]
+            }
+        }
+        if dual && i == plan.intensity {
+            dual = false
+            if !c.writes { for k in 0..at - zero { j.norm[k] = 0.5 * (j.norm[k] + j.norm[second + k]) } }
+        }
+        let keep: Option<u64> = if i == f.end - 1 { .None } else { .Some(at - zero) }
+        let p = Piece { at, size, bits, blocks, blocks_before: blocks, lm: f.lm.to_i64(), fill: fx }
+        if dual {
+            fx = band(mut c, mut j, mut x, Piece { bits: bits / 2, ..p }, low, keep, 1.0)
+            fy = band(mut c, mut j, mut x, Piece { at: apart + at, bits: bits / 2, fill: fy, ..p }, low.map { move v => v + second }, keep.map { move v => v + second }, 1.0)
+        } else {
+            let whole = Piece { fill: fx | fy, ..p }
+            fx = if stereo { both(mut c, mut j, mut x, apart + at, whole, low, keep) } else { band(mut c, mut j, mut x, whole, low, keep, 1.0) }
+            fy = fx
+        }
+        masks[i] = fx
+        masks[i + BANDS] = fy
+        balance += plan.shape[i] + tell
+        fresh = bits > size.to_i64() * 8
+        j.calm = false
+    }
+    masks
+}
+
+/// Above speech, the second band is wider than all there is to copy, so the copy repeats.
+priv fn fold_hybrid(mut j: Job, m: u64, start: u64, second: u64, dual: bool) {
+    let one = m * (opus.celt_tables.BANDS[start + 1] - opus.celt_tables.BANDS[start])
+    let two = m * (opus.celt_tables.BANDS[start + 2] - opus.celt_tables.BANDS[start + 1])
+    if two <= one { return }
+    for k in 0..two - one {
+        j.norm[one + k] = j.norm[2 * one - two + k]
+        if dual { j.norm[second + one + k] = j.norm[second + 2 * one - two + k] }
+    }
+}

@@ -1,0 +1,285 @@
+/// Checks `voice` against the MLS working group's test vectors for cipher suite 2.
+///
+/// Cases that need parts of MLS which DAVE does not use must be refused for exactly that reason.
+namespace voice
+
+const NO_TREE: str = "a welcome lacks the tree"
+const INLINE: str = "a commit holds a proposal of its own"
+const NOT_DAVE: str = "a proposal is neither an add nor a remove"
+
+// How many cases must match, so that none goes missing unnoticed.
+const TREES: u64 = 14
+const PATHS: u64 = 328
+const WELCOMES: u64 = 17
+const COMMITS: u64 = 15
+
+struct Tally { good: u64, refused: u64, bad: u64 }
+
+priv fn hex(v: std.json.Value) -> Vec<u8> fails { voice.codec.Refused } {
+    let .Some(s) = v.as_str() else { fail voice.codec.refused("vector: not a string") }
+    try { std.enc.hex_decode_vec(s)? } catch { std.Malformed { .. } => fail voice.codec.refused("vector: not hex") }
+}
+
+priv fn at(v: std.json.Value, name: str) -> std.json.Value fails { voice.codec.Refused } {
+    let .Some(x) = v.get_view(name) else { fail voice.codec.refused("vector: no $name") }
+    x.to_owned()
+}
+
+priv fn bytes_at(v: std.json.Value, name: str) -> Vec<u8> fails { voice.codec.Refused } { hex(at(v, name)?)? }
+
+priv fn number_at(v: std.json.Value, name: str) -> u64 fails { voice.codec.Refused } {
+    let .Some(n) = at(v, name)?.as_u64() else { fail voice.codec.refused("vector: $name is no number") }
+    n
+}
+
+priv fn list_at(v: std.json.Value, name: str) -> Vec<std.json.Value> fails { voice.codec.Refused } {
+    let found = at(v, name)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..found.len() {
+        if found.at_view(i) is .Some(x) { out.push(x.to_owned()) }
+    }
+    out
+}
+
+priv fn pair_at(v: std.json.Value, name: str) -> voice.p256.KeyPair fails { voice.codec.Refused } {
+    let raw = bytes_at(v, name)?
+    if raw.len() != 32 { fail voice.codec.refused("vector: bad key length") }
+    let private: [u8; 32] = [0; 32]
+    for i in 0..32 { private[i] = raw[i] }
+    let made = try voice.p256.key_pair(private)
+    let .Ok(pair) = made else { fail voice.codec.refused("vector: bad key") }
+    pair
+}
+
+priv fn same(what: str, got: [u8], want: [u8]) fails { voice.codec.Refused } {
+    if !std.bytes.eq(got, want) { fail voice.codec.refused("MISMATCH in $what") }
+}
+
+/// Counts one case. A refusal is right only for one of the reasons in `allowed`.
+priv fn count(mut t: Tally, name: str, got: std.Result<(), voice.codec.Refused>, allowed: Vec<str>) needs { std.sys.Stdio } {
+    match got {
+        .Ok(_) => t.good += 1,
+        .Err(e) => {
+            if allowed.contains(e.why) {
+                t.refused += 1
+            } else {
+                t.bad += 1
+                std.sys.Stdio.eprintln("BAD  $name: ${e.why}")
+            }
+        },
+    }
+}
+
+// Trees.
+
+priv fn check_tree(v: std.json.Value) fails { voice.codec.Refused } {
+    let t = voice.mls_tree.decode(bytes_at(v, "tree")?)?
+    same("the encoded tree", voice.mls_tree.encode(t), bytes_at(v, "tree")?)?
+    let hashes = list_at(v, "tree_hashes")?
+    if hashes.len() != t.nodes.len() { fail voice.codec.refused("MISMATCH in the tree's width") }
+    for i in 0..hashes.len() { same("tree hash $i", voice.mls_tree.hash_at(t, i, []), hex(hashes[i])?)? }
+    let wanted = list_at(v, "resolutions")?
+    for i in 0..wanted.len() {
+        let got = "[${std.text.join(voice.mls_tree.resolution(t, i).map { x => "$x" }, ",")}]"
+        if got != wanted[i].encode() { fail voice.codec.refused("MISMATCH in resolution $i") }
+    }
+    voice.mls_tree.check(t, bytes_at(v, "group_id")?)?
+}
+
+// Update paths.
+
+/// The group as one member of the vector sees it, one epoch before the path's.
+priv fn member(v: std.json.Value, who: std.json.Value, tree: voice.mls_tree.Tree) -> voice.mls_group.Group fails { voice.codec.Refused } {
+    let me = number_at(who, "index")?
+    let held: Vec<voice.mls_group.Held> = [voice.mls_group.Held { node: 2 * me, pair: pair_at(who, "encryption_priv")? }]
+    for p in list_at(who, "path_secrets")? {
+        held.push(voice.mls_group.Held { node: number_at(p, "node")?, pair: voice.mls_group.node_pair(bytes_at(p, "path_secret")?)? })
+    }
+    for h in held { same("a held key", h.pair.public, voice.mls_tree.key_of(tree, h.node))? }
+    voice.mls_group.Group {
+        group_id: bytes_at(v, "group_id")?, epoch: number_at(v, "epoch")? - 1, tree: tree.clone(), extensions: [0],
+        confirmed: bytes_at(v, "confirmed_transcript_hash")?, interim: [],
+        secrets: voice.mls_group.Secrets { init: [], confirm: [], membership: [], exporter: [], authenticator: [] },
+        me, held, signer: pair_at(who, "signature_priv")?,
+    }
+}
+
+priv fn check_paths(v: std.json.Value) -> u64 fails { voice.codec.Refused } {
+    let tree = voice.mls_tree.decode(bytes_at(v, "ratchet_tree")?)?
+    let opened: u64 = 0
+    for u in list_at(v, "update_paths")? {
+        let sender = number_at(u, "sender")?
+        let r = voice.codec.reading(bytes_at(u, "update_path")?)
+        let path = voice.mls_message.read_path(mut r)?
+        voice.codec.finish(r)?
+        for who in list_at(v, "leaves_private")? {
+            if number_at(who, "index")? == sender { continue }
+            let g = member(v, who, tree)?
+            let applied = voice.mls_group.Applied { tree: tree.clone(), joined: [], removes: false }
+            let moved = voice.mls_group.follow_path(g, applied, sender, path)?
+            same("a commit secret", moved.commit_secret, bytes_at(u, "commit_secret")?)?
+            same("a new tree's hash", voice.mls_tree.tree_hash(moved.tree), bytes_at(u, "tree_hash_after")?)?
+            opened += 1
+        }
+    }
+    opened
+}
+
+// Whole groups.
+
+/// The secret of the pre-shared keys a welcome names (RFC 9420 section 8.4). DAVE never uses any, but
+/// the published groups start from one.
+priv fn psk_secret(v: std.json.Value, named: Vec<u8>) -> Vec<u8> fails { voice.codec.Refused } {
+    let ids: Vec<Vec<u8>> = []
+    let keys: Vec<Vec<u8>> = []
+    let r = voice.codec.reading(named)
+    while voice.codec.left(r) > 0 {
+        let start = r.at
+        if voice.codec.number(mut r, 1)? != 1 { fail voice.codec.refused("vector: not an external key") }
+        let id = voice.codec.vec(mut r)?
+        let _ = voice.codec.vec(mut r)?
+        ids.push(voice.codec.since(r, start))
+        for k in list_at(v, "external_psks")? {
+            if bytes_at(k, "psk_id")? == id { keys.push(bytes_at(k, "psk")?) }
+        }
+    }
+    if keys.len() != ids.len() { fail voice.codec.refused("vector: a key is missing") }
+    let secret = voice.mls_crypto.zeros()
+    for i in 0..ids.len() {
+        let label = std.bytes.Bytes.new()
+        label.push_bytes(ids[i])
+        label.push_u16_be(i.to_u16())
+        label.push_u16_be(ids.len().to_u16())
+        let one = voice.mls_crypto.extract(voice.mls_crypto.zeros(), keys[i])
+        let input = voice.mls_crypto.expand(one, "derived psk", label, voice.mls_crypto.HASH_LEN)?
+        secret = voice.mls_crypto.extract(input, secret)
+    }
+    secret
+}
+
+priv fn enter_group(v: std.json.Value) -> voice.mls_group.Group fails { voice.codec.Refused } {
+    // Both carry the four bytes of an MLSMessage in front.
+    let package = bytes_at(v, "key_package")?
+    let r = voice.codec.reading(package.slice(4, package.len()))
+    let j = voice.mls_group.Joiner {
+        signer: pair_at(v, "signature_priv")?, init: pair_at(v, "init_priv")?, leaf_key: pair_at(v, "encryption_priv")?,
+        package: voice.mls_message.read_key_package(mut r)?,
+    }
+    let welcome = bytes_at(v, "welcome")?
+    let invitation = voice.mls_group.open_invitation(j, welcome.slice(4, welcome.len()))?
+    let g = voice.mls_group.accept(j, invitation, psk_secret(v, invitation.psks)?)?
+    same("the first authenticator", voice.mls_group.authenticator(g), bytes_at(v, "initial_epoch_authenticator")?)?
+    g
+}
+
+/// Reads a member's proposal. In DAVE only the gateway proposes, so `voice` itself has no use for this.
+priv fn member_proposal(message: Vec<u8>) -> voice.mls_message.Proposal fails { voice.codec.Refused } {
+    let r = voice.codec.reading(message)
+    let _ = voice.codec.take(mut r, 4)?
+    let _ = voice.codec.vec(mut r)?
+    let _ = voice.codec.take(mut r, 13)?
+    let _ = voice.codec.vec(mut r)?
+    let _ = voice.codec.take(mut r, 1)?
+    let change: voice.mls_message.Change = match voice.codec.number(mut r, 2)? {
+        1 => .Add { package: voice.mls_message.read_key_package(mut r)? },
+        3 => .Remove { index: voice.codec.number(mut r, 4)? },
+        _ => fail voice.codec.refused(NOT_DAVE),
+    }
+    // The reference covers all but the version in front and the 33-byte membership tag behind.
+    let reference = voice.mls_crypto.reference("MLS 1.0 Proposal Reference", message.slice(2, message.len() - 33))
+    voice.mls_message.Proposal { reference, change }
+}
+
+priv fn next_epoch(g: voice.mls_group.Group, e: std.json.Value) -> voice.mls_group.Group fails { voice.codec.Refused } {
+    let proposals: Vec<voice.mls_message.Proposal> = []
+    for p in list_at(e, "proposals")? { proposals.push(member_proposal(hex(p)?)?) }
+    let next = voice.mls_group.follow(g, bytes_at(e, "commit")?, proposals)?
+    same("an authenticator", voice.mls_group.authenticator(next), bytes_at(e, "epoch_authenticator")?)?
+    next
+}
+
+priv fn suite_2(dir: str, name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = std.json.Value.parse(std.sys.Fs.read_text("$dir/$name.json")?)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..all.len() {
+        let .Some(v) = all.at_view(i) else { continue }
+        if v.get_view("cipher_suite") is .Some(n) && n.as_u64() == .Some(2) { out.push(v.to_owned()) }
+    }
+    out
+}
+
+/// Prints one line, and answers whether it is as good as it must be.
+priv fn report(what: str, t: Tally, needed: u64) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$what: ${t.good} of $needed match, ${t.refused} refused as not part of DAVE, ${t.bad} bad")
+    t.bad == 0 && t.good == needed
+}
+
+priv fn nothing() -> Tally { Tally { good: 0, refused: 0, bad: 0 } }
+
+priv fn run_trees(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let trees = nothing()
+    for v in suite_2(dir, "tree-validation")? { count(mut trees, "tree", try check_tree(v), []) }
+    let paths = nothing()
+    for v in suite_2(dir, "treekem")? {
+        match try check_paths(v) {
+            .Ok(n) => paths.good += n,
+            .Err(e) => count(mut paths, "path", .Err(e.clone()), []),
+        }
+    }
+    let a = report("trees", trees, TREES)
+    let b = report("update paths", paths, PATHS)
+    a && b
+}
+
+priv fn run_groups(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let welcomes = nothing()
+    let commits = nothing()
+    let all = suite_2(dir, "passive-client-welcome")?
+    for v in suite_2(dir, "passive-client-handling-commit")? { all.push(v.clone()) }
+    for i in 0..all.len() {
+        let entered = try enter_group(all[i])
+        let .Ok(first) = entered else {
+            count(mut welcomes, "welcome $i", .Err(voice.codec.refused(if entered is .Err(e) { e.why.clone() } else { "" })), [NO_TREE])
+            continue
+        }
+        welcomes.good += 1
+        let g = first.clone()
+        let epochs = (try list_at(all[i], "epochs")).ok() ?? []
+        for k in 0..epochs.len() {
+            match try next_epoch(g, epochs[k]) {
+                .Ok(next) => {
+                    commits.good += 1
+                    g = next.clone()
+                },
+                .Err(e) => {
+                    count(mut commits, "commit $i.$k", .Err(e.clone()), [INLINE, NOT_DAVE])
+                    break
+                },
+            }
+        }
+    }
+    let a = report("welcomes", welcomes, WELCOMES)
+    let b = report("commits", commits, COMMITS)
+    a && b
+}
+
+/// Usage: `vectors DIR`, where DIR holds the four files.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let dir = std.os.args()[0]
+            let a = run_trees(dir)?
+            let b = run_groups(dir)?
+            if a && b { 0 } else { 1 }
+        } catch {
+            std.sys.IoError { path, kind } => broken("$path: $kind"),
+            std.Malformed { at } => broken("not UTF-8 at $at"),
+            _ => broken("not JSON"),
+        }
+    }
+}
+
+priv fn broken(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vectors: $why")
+    2
+}

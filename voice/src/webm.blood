@@ -1,0 +1,139 @@
+/// Takes the Opus packets out of a WebM stream as its bytes arrive.
+namespace voice.webm
+
+const SEGMENT: u64 = 0x18538067
+const CLUSTER: u64 = 0x1F43B675
+const BLOCK_GROUP: u64 = 0xA0
+const TRACKS: u64 = 0x1654AE6B
+const TRACK_ENTRY: u64 = 0xAE
+const TRACK_NUMBER: u64 = 0xD7
+const CODEC: u64 = 0x86
+const SIMPLE_BLOCK: u64 = 0xA3
+const BLOCK: u64 = 0xA1
+/// Opus' own header, and how much of a block's end is not sound, in nanoseconds.
+const CODEC_HEAD: u64 = 0x63A2
+const DISCARD: u64 = 0x75A2
+const NS_PER_MS: u64 = 1_000_000
+const SAMPLES_PER_MS: u64 = 48
+/// Bits of a block's flags that say several frames share it.
+const LACING: u8 = 0x06
+/// The largest element that is kept in memory; bigger ones are skipped or refused.
+const MAX_KEPT: u64 = 1_048_576
+
+/// A stream being read.
+pub struct Webm {
+    rx: Vec<u8>,
+    /// Bytes still to throw away.
+    skip: u64,
+    /// The track whose description is being read, and the one that holds Opus.
+    number: u64,
+    codec: str,
+    opus: Option<u64>,
+    notes: voice.opus.Notes,
+}
+
+pub fn create() -> Webm { Webm { rx: [], skip: 0, number: 0, codec: "", opus: .None, notes: voice.opus.Notes {} } }
+
+@derive(Copy)
+struct Number { value: u64, len: u64, unknown: bool }
+
+/// A variable-length number at `at`. `keep_marker` leaves the length bit in, as element names have it.
+priv fn number(b: Vec<u8>, at: u64, keep_marker: bool) -> Option<Number> fails { voice.codec.Refused } {
+    if at >= b.len() { return .None }
+    let first = b[at].to_u64()
+    if first == 0 { fail voice.codec.refused("the WebM stream is malformed") }
+    let len: u64 = 1
+    while first & (0x100 >> len) == 0 { len += 1 }
+    if at + len > b.len() { return .None }
+    let value = if keep_marker { first } else { first & ((0x80 >> (len - 1)) - 1) }
+    let ones = !keep_marker && value == (0x80 >> (len - 1)) - 1
+    for i in 1..len {
+        value = (value << 8) | b[at + i].to_u64()
+        if b[at + i] != 0xFF { ones = false }
+    }
+    .Some(Number { value, len, unknown: ones })
+}
+
+priv fn is_container(id: u64) -> bool {
+    id == SEGMENT || id == CLUSTER || id == BLOCK_GROUP || id == TRACKS || id == TRACK_ENTRY
+}
+
+priv fn is_kept(id: u64) -> bool { id == TRACK_NUMBER || id == CODEC || id == SIMPLE_BLOCK || id == BLOCK || id == CODEC_HEAD || id == DISCARD }
+
+/// Notes the Opus track once both its number and its codec are known.
+priv fn note_track(mut w: Webm) {
+    if w.opus.is_none() && w.codec == "A_OPUS" && w.number != 0 { w.opus = .Some(w.number) }
+}
+
+/// Samples in a padding; a negative one means nothing to drop.
+priv fn padding(content: Vec<u8>) -> u64 {
+    if content.is_empty() || content.len() > 8 || content[0] & 0x80 != 0 { return 0 }
+    let ns: u64 = 0
+    for b in content { ns = (ns << 8) | b.to_u64() }
+    ns / NS_PER_MS * SAMPLES_PER_MS + ns % NS_PER_MS * SAMPLES_PER_MS / NS_PER_MS
+}
+
+/// The packet in a block, when it belongs to the Opus track.
+priv fn packet_of(w: Webm, block: Vec<u8>) -> Option<Vec<u8>> fails { voice.codec.Refused } {
+    let .Some(track) = number(block, 0, false)? else { return .None }
+    if !(w.opus is .Some(o) && o == track.value) { return .None }
+    // After the track: two bytes of time and one of flags.
+    let start = track.len + 3
+    if start > block.len() { fail voice.codec.refused("a WebM block is too short") }
+    if block[start - 1] & LACING != 0 { fail voice.codec.refused("the WebM stream packs several frames in a block") }
+    .Some(block.slice(start, block.len()))
+}
+
+/// Takes in more bytes and answers with the packets they complete.
+pub fn feed(mut w: Webm, bytes: [u8]) -> Vec<Vec<u8>> fails { voice.codec.Refused } {
+    w.rx.push_bytes(bytes)
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    loop {
+        let gone = std.num.min(w.skip, w.rx.len() - at)
+        w.skip -= gone
+        at += gone
+        if w.skip > 0 { break }
+        let .Some(id) = number(w.rx, at, true)? else { break }
+        let .Some(size) = number(w.rx, at + id.len, false)? else { break }
+        let body = at + id.len + size.len
+        if is_container(id.value) {
+            // What is inside a container is read as if it stood in the open.
+            if id.value == TRACK_ENTRY {
+                w.number = 0
+                w.codec = ""
+            }
+            at = body
+            continue
+        }
+        if size.unknown { fail voice.codec.refused("a WebM element has no size") }
+        if !is_kept(id.value) {
+            w.skip = size.value
+            at = body
+            continue
+        }
+        if size.value > MAX_KEPT { fail voice.codec.refused("a WebM element is too large") }
+        if body + size.value > w.rx.len() { break }
+        let content = w.rx.slice(body, body + size.value)
+        at = body + size.value
+        if id.value == TRACK_NUMBER {
+            let n: u64 = 0
+            for b in content { n = ((n & 0xFFFFFF) << 8) | b.to_u64() }
+            w.number = n
+            note_track(mut w)
+        } else if id.value == CODEC {
+            w.codec = std.text.from_utf8(content) catch { std.Malformed { at: _ } => fail voice.codec.refused("a codec name is not text") }
+            note_track(mut w)
+        } else if id.value == CODEC_HEAD {
+            // Only Opus' header has the mark that this looks for.
+            voice.opus.read_head(mut w.notes, content)
+        } else if id.value == DISCARD {
+            w.notes.trim = padding(content)
+        } else if packet_of(w, content)? is .Some(p) {
+            w.notes.trim = 0
+            out.push(p.clone())
+        }
+    }
+    w.rx = w.rx.slice(at, w.rx.len())
+    out
+}

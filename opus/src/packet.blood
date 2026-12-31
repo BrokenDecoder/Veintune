@@ -1,0 +1,112 @@
+/// How an Opus packet is laid out (RFC 6716, section 3).
+namespace opus.packet
+
+const MAX_FRAME: u64 = 1275
+/// The longest packet allowed: 120 ms.
+const MAX_SAMPLES: u64 = 5760
+
+/// Which half of Opus carries a packet: speech, music, or both at once.
+@derive(Copy, Eq)
+pub enum Mode { Speech, Both, Music }
+
+@derive(Copy)
+pub struct Head {
+    pub mode: Mode
+    /// Samples in each channel of a frame.
+    pub size: u64
+    pub channels: u64
+    /// The rate of the speech half, in kHz.
+    pub khz: u64
+    /// Where the bands of the music half end.
+    pub end: u64
+}
+
+pub struct Packet { pub head: Head, pub frames: Vec<Vec<u8>> }
+
+pub struct Broken { pub why: str }
+
+priv fn broken() -> Broken { Broken { why: "This is not an Opus packet" } }
+
+priv fn head(first: u8) -> Head {
+    let config = first.to_u64() >> 3
+    let channels: u64 = if first & 4 != 0 { 2 } else { 1 }
+    if config < 12 {
+        let size: u64 = if config & 3 == 3 { 2880 } else { 480 << (config & 3) }
+        return Head { mode: .Speech, size, channels, khz: 8 + 4 * (config >> 2), end: 17 }
+    }
+    if config < 16 { return Head { mode: .Both, size: 480 << (config & 1), channels, khz: 16, end: if config < 14 { 19 } else { 21 } } }
+    let ends: [u64; 4] = [13, 17, 19, 21]
+    Head { mode: .Music, size: 120 << (config & 3), channels, khz: 16, end: ends[(config >> 2) & 3] }
+}
+
+/// A length of one or two bytes: the length, and how many bytes it took.
+priv fn length(p: [u8], at: u64, end: u64) -> (u64, u64) fails { Broken } {
+    if at >= end { fail broken() }
+    let a = p[at].to_u64()
+    if a < 252 { return (a, 1) }
+    if at + 1 >= end { fail broken() }
+    (a + 4 * p[at + 1].to_u64(), 2)
+}
+
+/// Splits a packet into its frames.
+pub fn parse(p: [u8]) -> Packet fails { Broken } {
+    if p.len == 0 { fail broken() }
+    let head = head(p[0])
+    let at: u64 = 1
+    let end = p.len
+    let sizes: Vec<u64> = []
+    let count: u64 = 1
+    match p[0] & 3 {
+        0 => {},
+        1 => {
+            count = 2
+            if (end - at) % 2 != 0 { fail broken() }
+            sizes.push((end - at) / 2)
+        },
+        2 => {
+            count = 2
+            let (n, took) = length(p, at, end)?
+            at += took
+            sizes.push(n)
+        },
+        _ => {
+            if at >= end { fail broken() }
+            let b = p[at].to_u64()
+            at += 1
+            count = b & 63
+            if count == 0 || count * head.size > MAX_SAMPLES { fail broken() }
+            if b & 64 != 0 {
+                let more = true
+                while more {
+                    if at >= end { fail broken() }
+                    let pad = p[at].to_u64()
+                    at += 1
+                    more = pad == 255
+                    let drop = if more { 254 } else { pad }
+                    if at + drop > end { fail broken() }
+                    end -= drop
+                }
+            }
+            if b & 128 != 0 {
+                for _ in 1..count {
+                    let (n, took) = length(p, at, end)?
+                    at += took
+                    sizes.push(n)
+                }
+            } else {
+                if (end - at) % count != 0 { fail broken() }
+                for _ in 1..count { sizes.push((end - at) / count) }
+            }
+        },
+    }
+    if count * head.size > MAX_SAMPLES { fail broken() }
+    let frames: Vec<Vec<u8>> = []
+    for n in sizes {
+        if n > MAX_FRAME || at + n > end { fail broken() }
+        frames.push(p[at..at + n].to_vec())
+        at += n
+    }
+    if end - at > MAX_FRAME { fail broken() }
+    frames.push(p[at..end].to_vec())
+    Packet { head, frames }
+}

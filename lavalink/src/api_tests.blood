@@ -1,0 +1,181 @@
+namespace lavalink.api_tests
+
+priv fn at(ms: u64) -> lavalink.player.Now { lavalink.player.Now { mono: ms, wall: 1667857581613 } }
+
+/// A node with session `s1` open on connection 7.
+priv fn fresh() -> lavalink.node.Node {
+    let config = lavalink.config.Config {
+        address: "127.0.0.1", port: 0, password: "pw", update_seconds: 5, disabled_filters: ["karaoke"],
+        sources: lavalink.sources_tests.settings(), insecure_voice: false,
+    }
+    let n = lavalink.node.create(config, 0)
+    let _ = lavalink.node.open(mut n, 7, 77, .None, "s1", at(0))
+    n
+}
+
+priv fn done(a: lavalink.api.Answer) -> lavalink.api.Reply {
+    match a {
+        .Done { reply } => reply.clone(),
+        .Waits { identifier } => lavalink.api.Reply { status: 0, kind: "", body: identifier.clone() },
+    }
+}
+
+priv fn ask(mut n: lavalink.node.Node, method: str, target: str, body: str, now: lavalink.player.Now) -> lavalink.api.Reply {
+    ask_with(mut n, method, target, body, .None, now)
+}
+
+priv fn ask_with(mut n: lavalink.node.Node, method: str, target: str, body: str, found: Option<lavalink.sources.Found>, now: lavalink.player.Now) -> lavalink.api.Reply {
+    let q = target.find("?") catch { NotFound {} => target.len() }
+    done(lavalink.api.answer(mut n, lavalink.api.Request {
+        method: method.clone(), path: target[0..q].clone(), query: target[std.num.min(q + 1, target.len())..target.len()].clone(),
+        password: .Some("pw"), body: std.bytes.of_str(body),
+    }, found, now))
+}
+
+const PLAYER: str = "/v4/sessions/s1/players/817327181659111454"
+
+priv fn play_body() -> str { "{\"track\":{\"encoded\":\"${lavalink.track_tests.SAMPLE}\",\"userData\":{\"by\":\"me\"}}}" }
+
+test "api_wants_the_password" {
+    let n = fresh()
+    let r = lavalink.api.Request { method: "GET", path: "/version", query: "", password: .None, body: [] }
+    assert done(lavalink.api.answer(mut n, r, .None, at(0))).status == 401
+    r.password = .Some("nope")
+    assert done(lavalink.api.answer(mut n, r, .None, at(0))).status == 403
+    r.password = .Some("pw")
+    assert done(lavalink.api.answer(mut n, r, .None, at(0))).body == lavalink.api.VERSION
+}
+
+// The shape of upstream ErrorSerializerTest.kt, without the trace.
+test "api_error_shape" {
+    let n = fresh()
+    let r = ask(mut n, "GET", "/v4/sessions/xtaug914v9k5032f/players/817327181659111454", "", at(0))
+    assert r.status == 404
+    assert r.body == "{\"timestamp\":1667857581613,\"status\":404,\"error\":\"Not Found\",\"message\":\"Session not found\",\"path\":\"/v4/sessions/xtaug914v9k5032f/players/817327181659111454\"}"
+    assert ask(mut n, "GET", PLAYER, "", at(0)).body.contains("Player not found")
+    assert ask(mut n, "GET", "/nope", "", at(0)).status == 404
+    assert ask(mut n, "GET", "/v4/sessions/s1/x", "", at(0)).status == 404
+    assert ask(mut n, "POST", "/v4/info", "", at(0)).status == 405
+    assert ask(mut n, "PATCH", PLAYER, "{", at(0)).status == 400
+    assert ask(mut n, "PATCH", "/v4/sessions/s1/players/abc", "{}", at(0)).status == 400
+}
+
+test "api_plays_and_stops" {
+    let n = fresh()
+    let _ = lavalink.node.drain(mut n, 7)
+    let r = ask(mut n, "PATCH", PLAYER, play_body(), at(0))
+    assert r.status == 200 && r.body.contains("\"title\":\"Rick Astley - Never Gonna Give You Up\"") && r.body.contains("\"by\":\"me\"")
+    let sent = lavalink.node.drain(mut n, 7)
+    assert sent.len() == 2 && sent[0].contains("TrackStartEvent") && sent[1].contains("\"op\":\"playerUpdate\"")
+    assert ask(mut n, "GET", "/v4/stats", "", at(5)).body.contains("\"players\":1,\"playingPlayers\":1,\"uptime\":5")
+    assert ask(mut n, "PATCH", "$PLAYER?noReplace=true", "{\"track\":{\"encoded\":null}}", at(0)).body.contains("Rick")
+    assert ask(mut n, "PATCH", PLAYER, "{\"track\":{\"encoded\":null}}", at(0)).body.contains("\"track\":null")
+    assert lavalink.node.drain(mut n, 7)[0].contains("\"reason\":\"stopped\"")
+    assert ask(mut n, "DELETE", PLAYER, "", at(0)).status == 204
+    assert ask(mut n, "GET", "/v4/sessions/s1/players", "", at(0)).body == "[]"
+}
+
+test "api_reports_what_it_cannot_do" {
+    let n = fresh()
+    assert ask(mut n, "PATCH", PLAYER, "{\"encodedTrack\":\"zz\"}", at(0)).status == 500
+    assert ask(mut n, "GET", "/v4/loadtracks", "", at(0)).status == 400
+    assert ask(mut n, "GET", "/v4/routeplanner/status", "", at(0)).status == 204
+    assert ask(mut n, "POST", "/v4/routeplanner/free/all", "", at(0)).status == 500
+    assert !ask(mut n, "GET", "/v4/info", "", at(0)).body.contains("karaoke")
+}
+
+test "api_waits_until_an_identifier_is_looked_up" {
+    let n = fresh()
+    let path = "/v4/loadtracks?identifier=ytsearch%3Ax"
+    let first = ask(mut n, "GET", path, "", at(0))
+    assert first.status == 0 && first.body == "ytsearch:x"
+    assert ask_with(mut n, "GET", path, "", .Some(.Nothing), at(0)).body == "{\"loadType\":\"empty\",\"data\":null}"
+    assert ask_with(mut n, "GET", path, "", .Some(.Failed { why: "no net" }), at(0)).body.contains("\"loadType\":\"error\"")
+    let body = "{\"track\":{\"identifier\":\"x\"},\"volume\":7}"
+    assert ask(mut n, "PATCH", PLAYER, body, at(0)).status == 0
+    assert ask(mut n, "GET", PLAYER, "", at(0)).status == 404
+    let none = ask_with(mut n, "PATCH", PLAYER, body, .Some(.Nothing), at(0))
+    assert none.status == 400 && none.body.contains("No matches found for identifier")
+    assert ask_with(mut n, "PATCH", PLAYER, body, .Some(.Search { tracks: [] }), at(0)).body.contains("Cannot play a playlist or search result")
+    let t = lavalink.track.decode(lavalink.track_tests.SAMPLE)?
+    assert ask_with(mut n, "PATCH", PLAYER, body, .Some(.One { track: t }), at(0)).body.contains("dQw4w9WgXcQ")
+    assert lavalink.node.take_asks(mut n).len() == 1
+    assert lavalink.node.take_asks(mut n).is_empty()
+}
+
+test "api_sends_the_player_to_a_voice_channel" {
+    let n = fresh()
+    let body = "{\"voice\":{\"token\":\"a\",\"endpoint\":\"b\",\"sessionId\":\"c\",\"channelId\":\"12\"}}"
+    let r = ask(mut n, "PATCH", PLAYER, body, at(0))
+    assert r.status == 200 && r.body.contains("\"channelId\":\"12\"") && r.body.contains("\"connected\":false")
+    let work = lavalink.node.take_orders(mut n)
+    assert work.len() == 1 && lavalink.node.has_call(n, work[0].call)
+    assert work[0].orders[0] is .Join { place } && place.channel == 12 && place.user == 77
+    lavalink.node.hear(mut n, voice.call.Message { call: work[0].call, report: .State { track: 0, position_ms: 0, connected: true, ping_ms: 9 } })
+    assert ask(mut n, "PATCH", PLAYER, body, at(0)).body.contains("\"connected\":true,\"ping\":9")
+    assert lavalink.node.take_orders(mut n).is_empty()
+    assert ask(mut n, "PATCH", PLAYER, body.replace("12", "x"), at(0)).status == 400
+    assert ask(mut n, "DELETE", PLAYER, "", at(0)).status == 204
+    assert !lavalink.node.has_call(n, work[0].call)
+}
+
+test "api_decodes_tracks" {
+    let n = fresh()
+    let escaped = lavalink.track_tests.SAMPLE.replace("+", "%2B").replace("=", "%3D")
+    assert ask(mut n, "GET", "/v4/decodetrack?encodedTrack=$escaped", "", at(0)).body.contains("dQw4w9WgXcQ")
+    assert ask(mut n, "GET", "/v4/decodetrack?track=$escaped", "", at(0)).status == 200
+    assert ask(mut n, "GET", "/v4/decodetrack", "", at(0)).status == 400
+    assert ask(mut n, "POST", "/v4/decodetracks", "[\"${lavalink.track_tests.SAMPLE}\"]", at(0)).body.starts_with("[{\"encoded\"")
+    assert ask(mut n, "POST", "/v4/decodetracks", "[]", at(0)).body.contains("No tracks to decode provided")
+}
+
+test "session_updates_are_applied_in_order" {
+    let n = fresh()
+    assert ask(mut n, "PATCH", "/v4/sessions/s1", "{}", at(0)).body == "{\"resuming\":false,\"timeout\":60}"
+    assert ask(mut n, "PATCH", "/v4/sessions/s1", "{\"resuming\":true,\"timeout\":0}", at(0)).status == 400
+    assert ask(mut n, "PATCH", "/v4/sessions/s1", "{\"timeout\":10}", at(0)).body == "{\"resuming\":true,\"timeout\":10}"
+}
+
+test "session_resumes_with_what_it_missed" {
+    let n = fresh()
+    let _ = ask(mut n, "PATCH", "/v4/sessions/s1", "{\"resuming\":true,\"timeout\":120}", at(0))
+    let _ = ask(mut n, "PATCH", PLAYER, play_body(), at(0))
+    lavalink.node.tick(mut n, at(0))
+    lavalink.node.lost(mut n, 7, at(1000))
+    assert ask(mut n, "GET", PLAYER, "", at(1000)).status == 404
+    assert lavalink.node.can_resume(n, "s1")
+    lavalink.node.tick(mut n, at(61_000))
+    assert lavalink.node.open(mut n, 8, 77, .Some("s1"), "s2", at(62_000)) == "s1"
+    let got = lavalink.node.drain(mut n, 8)
+    assert got.len() == 3
+    assert got[0] == "{\"op\":\"ready\",\"resumed\":true,\"sessionId\":\"s1\"}"
+    assert got[1].contains("\"op\":\"stats\",\"frameStats\":null") && got[2].contains("playerUpdate")
+    assert !lavalink.node.can_resume(n, "s1")
+}
+
+test "session_ends_when_nobody_returns" {
+    let n = fresh()
+    let _ = ask(mut n, "PATCH", "/v4/sessions/s1", "{\"resuming\":true}", at(0))
+    lavalink.node.lost(mut n, 7, at(0))
+    lavalink.node.tick(mut n, at(59_999))
+    assert lavalink.node.can_resume(n, "s1")
+    lavalink.node.tick(mut n, at(60_000))
+    assert !lavalink.node.can_resume(n, "s1")
+    assert lavalink.node.open(mut n, 9, 77, .Some("s1"), "s2", at(60_001)) == "s2"
+    lavalink.node.lost(mut n, 9, at(60_002))
+    assert n.sessions.is_empty()
+}
+
+test "node_ticks_on_schedule" {
+    let n = fresh()
+    let _ = ask(mut n, "PATCH", PLAYER, play_body(), at(0))
+    let _ = lavalink.node.drain(mut n, 7)
+    lavalink.node.tick(mut n, at(0))
+    assert lavalink.node.drain(mut n, 7).len() == 2
+    lavalink.node.tick(mut n, at(4999))
+    assert lavalink.node.drain(mut n, 7).is_empty()
+    lavalink.node.tick(mut n, at(5000))
+    assert lavalink.node.drain(mut n, 7).len() == 1
+    lavalink.node.tick(mut n, at(60_000))
+    assert lavalink.node.drain(mut n, 7).len() == 2
+}

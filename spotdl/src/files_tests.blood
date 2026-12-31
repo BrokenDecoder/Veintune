@@ -1,0 +1,70 @@
+/// Playlist names come from upstream `tests/utils/test_m3u.py`; ffmpeg codec options from `spotdl/utils/ffmpeg.py`.
+namespace spotdl.files
+
+priv fn listed(list: str) -> spotdl.Song {
+    spotdl.Song { name: "test", artists: ["test"], artist: "test", album_artist: .Some("test"), duration: 1.0, list_name: .Some(list.clone()) }
+}
+
+priv fn paths(list: str, name: str) -> Vec<str> fails { spotdl.names.BadTemplate } {
+    let plan = spotdl.file_name.Plan { template: "", ext: "mp3" }
+    [p.path.clone() for p in playlists([listed(list)], name, plan)?]
+}
+
+test "playlist names follow the list" {
+    assert paths("something / or other", "./{list}")? == ["./something or other.m3u8"]
+    assert paths("mylist", "C:\\Music\\")? == ["C:\\Music/mylist.m3u8"]
+    assert paths("mylist", "./{list}/")? == ["./mylist/mylist.m3u8"]
+    assert paths("mylist", "")? == ["mylist.m3u8"]
+    assert paths("mylist", "all.m3u")? == ["all.m3u"]
+}
+
+test "a list name without any list plans nothing" {
+    let song = spotdl.Song { list_name: .None, ..listed("x") }
+    assert playlists([song], "{list}", spotdl.file_name.Plan { template: "", ext: "mp3" })?.is_empty()
+}
+
+test "playlist content has a header, an info line and a path" {
+    let text = m3u_content([listed("x")], spotdl.file_name.Plan { template: "{title}", ext: "mp3" })?
+    assert text == "#EXTM3U\n#EXTINF:1,test - test\ntest.mp3\n"
+}
+
+test "archive text is sorted and read back" {
+    let text = format_archive(["b", "a", "b"])
+    assert text == "a\nb\n"
+    assert parse_archive("  a \n\nb\n") == ["a", "b"]
+}
+
+priv fn codec_part(input_ext: str, format: str, bitrate: Option<str>) -> str {
+    let job = spotdl.convert.Job { input: "in.$input_ext", input_ext: input_ext.clone(), output: "out.$format", format: format.clone(), bitrate: bitrate.clone() }
+    std.text.join(spotdl.convert.ffmpeg_args(job, spotdl.Song {}), " ")
+}
+
+test "ffmpeg options follow the containers and the bitrate" {
+    assert codec_part("webm", "mp3", .Some("128k")).contains("-codec:a libmp3lame -b:a 128k")
+    assert codec_part("webm", "mp3", .Some("0")).contains("-q:a 0")
+    assert codec_part("webm", "opus", .None).contains("-vn -c:a copy")
+    assert codec_part("webm", "opus", .Some("96k")).contains("-codec:a libopus -b:a 96k")
+    assert codec_part("m4a", "opus", .None).contains("-c:a libopus")
+    assert codec_part("m4a", "m4a", .None).contains("-vn -c:a copy")
+    assert codec_part("webm", "flac", .None).contains("-codec:a flac -sample_fmt s16")
+}
+
+test "values cannot become options" {
+    assert spotdl.convert.split_args("-af \"volume=2, x\" 'a b'") == ["-af", "volume=2, x", "a b"]
+    let args = spotdl.convert.download_args("--exec=calc", "tmp", "mp3", .None)
+    assert args[args.len() - 2] == "--"
+    assert args[args.len() - 1] == "--exec=calc"
+    let job = spotdl.convert.Job { input: "a.webm", input_ext: "webm", output: "-x.mp3", format: "mp3" }
+    let line = spotdl.convert.ffmpeg_args(job, spotdl.Song {})
+    assert line[line.len() - 1] == "./-x.mp3"
+}
+
+test "yt-dlp output becomes results" {
+    let found = spotdl.convert.parse_results("{\"id\":\"abc\",\"title\":\"T\",\"duration\":12.5,\"uploader\":null,\"view_count\":7}\n{\"title\":\"no id\"}\n")?
+    assert found.len() == 1
+    assert found[0].url == "https://www.youtube.com/watch?v=abc"
+    assert found[0].duration == 12.5
+    assert found[0].views == 7
+    let got = spotdl.convert.parse_fetched("{\"id\":\"abc\",\"ext\":\"webm\",\"abr\":129.5,\"filepath\":\"tmp/abc.webm\"}\n")?
+    assert got is .Some(f) && f.bitrate == "129k" && f.path == "tmp/abc.webm"
+}

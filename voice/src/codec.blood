@@ -1,0 +1,76 @@
+/// The binary encoding MLS uses (RFC 9420 section 2): big-endian numbers and vectors with a
+/// variable-size length in front.
+namespace voice.codec
+
+/// Bytes that break the protocol, or a step it does not allow.
+pub struct Refused { why: str }
+
+/// The longest vector a two-byte and a four-byte length can tell.
+const TWO_BYTE_LIMIT: u64 = 0x4000
+const FOUR_BYTE_LIMIT: u64 = 0x40000000
+
+/// Bytes being read from the front.
+pub struct In { bytes: Vec<u8>, at: u64 }
+
+pub fn refused(why: str) -> Refused { Refused { why: why.clone() } }
+
+pub fn reading(bytes: [u8]) -> In { In { bytes: bytes.to_vec(), at: 0 } }
+
+pub fn left(r: In) -> u64 { r.bytes.len() - r.at }
+
+/// Everything read since position `start`.
+pub fn since(r: In, start: u64) -> Vec<u8> { r.bytes.slice(start, r.at) }
+
+/// The next `n` bytes.
+pub fn take(mut r: In, n: u64) -> Vec<u8> fails { Refused } {
+    if n > left(r) { fail refused("a message ends too early") }
+    let start = r.at
+    r.at = start + n
+    r.bytes.slice(start, start + n)
+}
+
+/// An unsigned big-endian number of `n` bytes, at most 8.
+pub fn number(mut r: In, n: u64) -> u64 fails { Refused } {
+    let out: u64 = 0
+    for b in take(mut r, n)? { out = (out << 8) | b.to_u64() }
+    out
+}
+
+/// A vector with its length in front. A length written longer than needed is refused.
+pub fn vec(mut r: In) -> Vec<u8> fails { Refused } {
+    let first = number(mut r, 1)?
+    let low = first & 0x3F
+    let len = match first >> 6 {
+        0 => low,
+        1 => (low << 8) | number(mut r, 1)?,
+        2 => (low << 24) | number(mut r, 3)?,
+        _ => fail refused("a vector length is malformed"),
+    }
+    let shortest = match first >> 6 {
+        0 => true,
+        1 => len > 0x3F,
+        _ => len >= TWO_BYTE_LIMIT,
+    }
+    if !shortest { fail refused("a vector length is not in its shortest form") }
+    take(mut r, len)?
+}
+
+/// Checks that nothing follows.
+pub fn finish(r: In) fails { Refused } {
+    if left(r) != 0 { fail refused("a message has extra bytes") }
+}
+
+/// Appends a vector with its length in front.
+pub fn push_vec(mut out: std.bytes.Bytes, v: [u8]) requires v.len < FOUR_BYTE_LIMIT {
+    if v.len <= 0x3F {
+        out.push_byte(v.len.to_u8())
+    } else if v.len < TWO_BYTE_LIMIT {
+        out.push_u16_be((0x4000 | v.len).to_u16())
+    } else {
+        out.push_u32_be((0x80000000 | v.len).to_u32())
+    }
+    out.push_bytes(v)
+}
+
+/// The bytes a writer collected.
+pub fn done(move out: std.bytes.Bytes) -> Vec<u8> { std.bytes.Bytes.into_vec(move out) }

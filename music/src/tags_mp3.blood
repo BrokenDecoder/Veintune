@@ -1,0 +1,184 @@
+/// The ID3 tags of MP3 files, and how long an MP3 plays.
+namespace music.tags
+
+const HEAD: u64 = 10
+/// Where the first frame of sound is looked for after the tag.
+const SEARCH: u64 = 16_384
+const KBITS_1: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+const KBITS_2: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+const RATES: [u64; 3] = [44_100, 48_000, 32_000]
+
+/// A number with 7 bits in each of four bytes.
+priv fn seven(b: Vec<u8>, at: u64) -> u64 { (big(b, at, 1) << 21) | (big(b, at + 1, 1) << 14) | (big(b, at + 2, 1) << 7) | big(b, at + 3, 1) }
+
+/// Takes out the zeros that were put in after 0xFF.
+priv fn plain(b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { if !(b[i] == 0 && i > 0 && b[i - 1] == 255) { out.push(b[i]) } }
+    out
+}
+
+priv fn utf16(b: Vec<u8>, from: u64, is_big: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = from
+    while i + 1 < b.len() {
+        let unit = if is_big { big(b, i, 2) } else { little(b, i, 2) }
+        i += 2
+        if unit >= 0xD800 && unit < 0xDC00 && i + 1 < b.len() {
+            let low = if is_big { big(b, i, 2) } else { little(b, i, 2) }
+            if low >= 0xDC00 && low < 0xE000 {
+                unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            }
+        }
+        if unit != 0xFEFF { out.push_scalar(if unit >= 0xD800 && unit < 0xE000 { 0xFFFD } else { unit.to_u32() }) }
+    }
+    out.into_str_lossy()
+}
+
+/// The text of a frame, whose first byte names the alphabet. Several values are joined by commas.
+priv fn words(b: Vec<u8>) -> str {
+    if b.is_empty() { return "" }
+    let text = match b[0] {
+        1 => utf16(b, 1, big(b, 1, 2) == 0xFEFF),
+        2 => utf16(b, 1, true),
+        3 => std.text.from_utf8_lossy(cut(b, 1, b.len())),
+        _ => {
+            let out = std.bytes.Bytes.new()
+            for i in 1..b.len() { out.push_scalar(b[i].to_u32()) }
+            out.into_str_lossy()
+        },
+    }
+    let all = ""
+    for part in text.split("\0") { add(mut all, clean(part)) }
+    all
+}
+
+/// Where the picture starts in its frame: after the alphabet, the kind of file, the use and a description.
+priv fn picture_at(b: Vec<u8>, old: bool) -> u64 {
+    let at: u64 = 4
+    if !old {
+        at = 1
+        while at < b.len() && b[at] != 0 { at += 1 }
+        at += 1
+    }
+    at += 1
+    let is_wide = big(b, 0, 1) == 1 || big(b, 0, 1) == 2
+    let step: u64 = if is_wide { 2 } else { 1 }
+    while at + step <= b.len() && big(b, at, step) != 0 { at += step }
+    at + step
+}
+
+priv fn frame(mut t: Found, id: str, b: Vec<u8>) {
+    match id {
+        "TIT2" | "TT2" => name(mut t.title, words(b)),
+        "TPE1" | "TP1" => name(mut t.artist, words(b)),
+        "TPE2" | "TP2" => name(mut t.album_artist, words(b)),
+        "APIC" | "PIC" => paint(mut t, cut(b, picture_at(b, id == "PIC"), b.len())),
+        _ => {},
+    }
+}
+
+/// The body of a frame without what its flags put around it; empty when it is packed or encrypted.
+priv fn unwrap(b: Vec<u8>, version: u64, flags: u64) -> Vec<u8> {
+    if version == 3 {
+        if flags & 0xC0 != 0 { return [] }
+        return if flags & 0x20 != 0 { cut(b, 1, b.len()) } else { b.clone() }
+    }
+    if version != 4 { return b.clone() }
+    if flags & 0x0C != 0 { return [] }
+    let from: u64 = (if flags & 0x40 != 0 { 1u64 } else { 0u64 }) + (if flags & 1 != 0 { 4u64 } else { 0u64 })
+    let body = cut(b, from, b.len())
+    if flags & 2 != 0 { plain(body) } else { body }
+}
+
+/// Reads the tag at the start of a file, and answers where the sound starts.
+priv fn id3(f: std.os.Fd, head: Vec<u8>, mut t: Found) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !says(head, 0, "ID3") || head.len() < HEAD { return 0 }
+    let version = head[3].to_u64()
+    let flags = head[5].to_u64()
+    let size = seven(head, 6)
+    let after = HEAD + size + (if flags & 0x10 != 0 { HEAD } else { 0 })
+    if version < 2 || version > 4 { return after }
+    // Before version 4 the whole tag may have zeros put in; then it is held in memory.
+    let whole: Vec<u8> = if flags & 0x80 != 0 && version < 4 { plain(piece(f, HEAD, size)?) } else { [] }
+    let end = if whole.is_empty() { size } else { whole.len() }
+    let at: u64 = 0
+    if flags & 0x40 != 0 && version > 2 {
+        let b = if whole.is_empty() { piece(f, HEAD, 4)? } else { cut(whole, 0, 4) }
+        at = if version == 3 { big(b, 0, 4) + 4 } else { seven(b, 0) }
+    }
+    let (letters, room): (u64, u64) = if version == 2 { (3, 6) } else { (4, HEAD) }
+    for _ in 0..MOST_PARTS {
+        if at + room > end { break }
+        let h = if whole.is_empty() { piece(f, HEAD + at, room)? } else { cut(whole, at, at + room) }
+        if h.len() < room || h[0] == 0 { break }
+        let id = std.text.from_utf8_lossy(cut(h, 0, letters))
+        let len = if version == 2 { big(h, 3, 3) } else if version == 3 { big(h, 4, 4) } else { seven(h, 4) }
+        if len > end - at - room { break }
+        let is_picture = id == "APIC" || id == "PIC"
+        if is_picture && !t.wants { t.seen = t.seen || len > 16 }
+        else if is_picture || id.starts_with("T") {
+            let b = if whole.is_empty() { piece(f, HEAD + at + room, len)? } else { cut(whole, at + room, at + room + len) }
+            frame(mut t, id, unwrap(b, version, if version == 2 { 0 } else { h[9].to_u64() }))
+        }
+        at += room + len
+    }
+    after
+}
+
+/// Thirty letters of the old tag, up to a zero, as a frame's text.
+priv fn old_field(b: Vec<u8>, from: u64) -> Vec<u8> {
+    let part: Vec<u8> = [0]
+    for i in from..from + 30 {
+        if b[i] == 0 { break }
+        part.push(b[i])
+    }
+    part
+}
+
+/// The old tag in a file's last 128 bytes.
+priv fn old_tag(f: std.os.Fd, size: u64, mut t: Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size < 128 { return }
+    let b = piece(f, size - 128, 128)?
+    if !says(b, 0, "TAG") { return }
+    name(mut t.title, words(old_field(b, 3)))
+    name(mut t.artist, words(old_field(b, 33)))
+}
+
+/// A frame of MPEG layer 3: its bytes, bits a second, samples, samples a second and where notes may follow.
+@derive(Copy)
+priv struct Frame { bytes: u64, bits: u64, samples: u64, rate: u64, notes: u64 }
+
+priv fn frame_at(b: Vec<u8>, at: u64) -> Option<Frame> {
+    let h = big(b, at, 4)
+    if at + 4 > b.len() || h >> 21 != 0x7FF || (h >> 17) & 3 != 1 { return .None }
+    let version = (h >> 19) & 3
+    let (kbits, rate) = ((h >> 12) & 15, (h >> 10) & 3)
+    if version == 1 || kbits == 0 || kbits == 15 || rate == 3 { return .None }
+    let is_one = version == 3
+    let bits = (if is_one { KBITS_1[kbits] } else { KBITS_2[kbits] }) * 1000
+    let per_second = RATES[rate] / (match version { 3 => 1u64, 2 => 2u64, _ => 4u64 })
+    let samples: u64 = if is_one { 1152 } else { 576 }
+    let is_mono = (h >> 6) & 3 == 3
+    let notes: u64 = if is_one { if is_mono { 21 } else { 36 } } else if is_mono { 13 } else { 21 }
+    .Some(Frame { bytes: samples / 8 * bits / per_second + ((h >> 9) & 1), bits, samples, rate: per_second, notes })
+}
+
+priv fn mp3(f: std.os.Fd, start: u64, size: u64, mut t: Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    old_tag(f, size, mut t)?
+    let b = piece(f, start, SEARCH)?
+    for at in 0..b.len() {
+        if b[at] != 255 { continue }
+        let .Some(one) = frame_at(b, at) else { continue }
+        // Two in a row, unless the file ends first, are no accident.
+        let next = at + one.bytes
+        if next + 4 <= b.len() && frame_at(b, next).is_none() { continue }
+        let notes = at + one.notes
+        let frames: u64 = 0
+        if (says(b, notes, "Xing") || says(b, notes, "Info")) && big(b, notes + 7, 1) & 1 == 1 { frames = big(b, notes + 8, 4) }
+        if says(b, at + 36, "VBRI") { frames = big(b, at + 50, 4) }
+        t.length_ms = if frames > 0 { frames * one.samples * 1000 / one.rate } else { (size - std.num.min(size, start + at)) * 8 * 1000 / one.bits }
+        return
+    }
+}

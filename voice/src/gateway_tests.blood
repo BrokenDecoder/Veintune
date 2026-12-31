@@ -1,0 +1,91 @@
+/// A whole voice conversation with a scripted gateway.
+namespace voice.gateway_tests
+
+priv fn place() -> voice.gateway.Place {
+    voice.gateway.Place { guild: 5, channel: 900, user: 1, session_id: "sess", token: "tok", endpoint: "voice.test" }
+}
+
+priv fn line(d: voice.gateway.Do) -> str {
+    match d {
+        .Text { text } => text.clone(),
+        .Binary { bytes } => "binary ${bytes[0]}",
+        .Discover { address, port, ssrc } => "discover $address $port $ssrc",
+        .Note { why } => "note $why",
+    }
+}
+
+priv fn key_text() -> str {
+    let out = "[1"
+    for _ in 1..32 { out.push(",1") }
+    out.push("]")
+    out
+}
+
+/// Brings a connection to the point where it can send.
+priv fn open(version: u64) -> voice.gateway.Gate needs { std.sys.Random } fails { voice.codec.Refused } {
+    let g = voice.gateway.create(place())?
+    let _ = voice.gateway.on_text(mut g, "{\"op\":8,\"d\":{\"heartbeat_interval\":13750.5,\"v\":8}}", 1000)?
+    let _ = voice.gateway.on_text(mut g, "{\"op\":2,\"d\":{\"ssrc\":77,\"ip\":\"127.0.0.1\",\"port\":4000,\"modes\":[\"aead_aes256_gcm_rtpsize\",\"aead_xchacha20_poly1305_rtpsize\"]}}", 1001)?
+    let _ = voice.gateway.on_text(mut g, "{\"op\":4,\"seq\":3,\"d\":{\"mode\":\"aead_aes256_gcm_rtpsize\",\"secret_key\":${key_text()},\"dave_protocol_version\":$version}}", 1002)?
+    g
+}
+
+test "a_connection_is_set_up" {
+    provide { std.sys.Host } {
+        let g = voice.gateway.create(place())?
+        assert line(voice.gateway.identify(g)) == "{\"op\":0,\"d\":{\"server_id\":\"5\",\"session_id\":\"sess\",\"token\":\"tok\",\"user_id\":\"1\",\"max_dave_protocol_version\":1}}"
+        assert voice.gateway.tick(mut g, 5).is_none()
+        let _ = voice.gateway.on_text(mut g, "{\"op\":8,\"d\":{\"heartbeat_interval\":13750.5}}", 1000)?
+        let .Some(beat) = voice.gateway.tick(mut g, 1000) else { fail voice.codec.refused("no heartbeat") }
+        assert line(beat) == "{\"op\":3,\"d\":{\"t\":1000,\"seq_ack\":-1}}"
+        assert voice.gateway.tick(mut g, 1001).is_none()
+        let _ = voice.gateway.on_text(mut g, "{\"op\":6,\"d\":{\"t\":1000}}", 1042)?
+        assert g.ping == 42
+        let found = voice.gateway.on_text(mut g, "{\"op\":2,\"d\":{\"ssrc\":77,\"ip\":\"203.0.113.1\",\"port\":4000,\"modes\":[\"aead_xchacha20_poly1305_rtpsize\"]}}", 1050)?
+        assert line(found[0]) == "discover 203.0.113.1 4000 77"
+        let chosen = voice.gateway.select(g, voice.transport.Outside { address: "198.51.100.2", port: 6000 })
+        assert line(chosen) == "{\"op\":1,\"d\":{\"protocol\":\"udp\",\"data\":{\"address\":\"198.51.100.2\",\"port\":6000,\"mode\":\"aead_xchacha20_poly1305_rtpsize\"}}}"
+        assert voice.gateway.audio(mut g, [0xFC, 1], 960)?.is_none()
+    }
+}
+
+test "plain_calls_send_at_once_and_encrypted_ones_wait_for_a_key" {
+    provide { std.sys.Host } {
+        let plain = open(0)?
+        assert plain.seq == 3
+        assert (voice.gateway.audio(mut plain, [0xFC, 1], 960)? ?? []).len() == 12 + 2 + 16 + 4
+        let g = open(1)?
+        assert voice.gateway.audio(mut g, [0xFC, 1], 960)?.is_none()
+        let key = voice.mls_crypto.key_pair(voice.mls_crypto.hash([200]))?
+        let hello: Vec<u8> = [0, 9, 25]
+        let sender = std.bytes.Bytes.new()
+        voice.codec.push_vec(mut sender, key.public)
+        sender.push_bytes([0, 1, 1, 1])
+        hello.push_bytes(sender)
+        assert voice.gateway.on_binary(mut g, hello).is_empty()
+        assert g.seq == 9
+        assert (voice.gateway.audio(mut g, [0xFC, 1], 960)? ?? []).len() == 12 + 2 + 12 + 16 + 4
+        assert line(voice.gateway.resume(g)) == "{\"op\":7,\"d\":{\"server_id\":\"5\",\"session_id\":\"sess\",\"token\":\"tok\",\"seq_ack\":9}}"
+    }
+}
+
+test "trouble_is_noted_or_ends_the_call" {
+    provide { std.sys.Host } {
+        let g = open(1)?
+        assert line(voice.gateway.on_binary(mut g, [0, 1, 25, 7])[0]).starts_with("note voice opcode 25")
+        assert line(voice.gateway.on_text(mut g, "{\"op\":24,\"d\":{}}", 5)?[0]).starts_with("note voice opcode 24")
+        assert (try voice.gateway.on_text(mut g, "nonsense", 5)).is_err()
+        assert (try voice.gateway.on_text(mut g, "{\"op\":2,\"d\":{\"ssrc\":1,\"ip\":\"x\",\"port\":1,\"modes\":[\"old\"]}}", 5)).is_err()
+        assert (try voice.gateway.on_text(mut g, "{\"op\":4,\"d\":{\"mode\":\"aead_aes256_gcm_rtpsize\",\"secret_key\":[1]}}", 5)).is_err()
+        assert (try voice.gateway.on_text(mut g, "{\"op\":8,\"d\":{\"heartbeat_interval\":0}}", 5)).is_err()
+    }
+}
+
+test "a_missed_heartbeat_shows" {
+    provide { std.sys.Host } {
+        let g = open(0)?
+        let _ = voice.gateway.tick(mut g, 1000)
+        assert !voice.gateway.is_silent(g, 9000)
+        assert voice.gateway.is_silent(g, 14_750)
+    }
+}

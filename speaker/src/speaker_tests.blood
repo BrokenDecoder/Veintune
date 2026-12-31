@@ -1,0 +1,111 @@
+/// A 440 Hz tone, a quarter of full loudness, as Chromium's encoder made it at 32 kbit/s: the first
+/// packets are of Opus' mixed kind, the later ones of its music kind.
+namespace speaker.speaker_tests
+
+const FIRST: [str; 6] = [
+    "fIf8zgLkN/0yaAApbr9gx+dC7rktBUFFunzqOqkDway8kJip1LCdwoY0erUgKIlpzhHLJyH+62dH+tbW19TrVkJJ1sP3uNN4exyzRnK0Zg0q",
+    "fIf//HaaCYfOdzKLpl86YiWEugP/LbM2zP9Hz+N4lvacfQP8oKbowSBBWHagy/vtspaQz4CJjkRzgNBE+Q0zgCMvYRs7Or0v",
+    "fIgCcOIqNducYCX66oQeYc/roEFsXtr6m3T9xiRSuOjRKUAcckJVDmtnYJPhK+gDe0gQtDu0eOKSiJwU1DB/GavvCtk9Lw==",
+    "fIgCcOIqRoq9Iy/TEpbUIDIHbryhEdtAo+7hWQ0b1BVmC40tmY1Viq6LvH6KU9r8lcbJGln0B2hxx6WjvbFftCE2onbMI/ya",
+    "fIgCcOIqNducUJLGylUry9u0j2fVlbBCwxJeM4+lO5YuhqISuXHAUJLmKLdmjBExIizD7SxxlOyEns03RWpPHD1EIprFMGSODJRAmg==",
+    "fIgCcOIqRoq9OX4HEECXPEvR+f1YOSodvob7IuSVcV2foEfuCy5P11ar4NQ70hRgdpXFxjoOUR226gEtBUk+P4KAvCCu02UACg==",
+]
+const LATER: [str; 8] = [
+    "/Kycpck5F9QlpAyjXca92R4iOTDMRNhNbcaEeYjV/Kvxs9GlnXERGx5K6mdC8NWVro6g2wMN7jdYJHMqSWoIW7Nzy0DxZuDLc8G2AADduyXu",
+    "/KxaeINCmVvHveaMPPNgOMFD1HtBuQeQaauXRcH+f0TjGOLV5q+MC7yBpTiyxPHZJcVR4EG7LRWL9vZ1wwPdibHVEaPxOFwaPsU/SWzdrbfu",
+    "/LAyQ/vhe8NOU+resL0VlviZ62d/ORORDZn8E5L3c38Ji01wA9Y2AhvGVjPMgh0xVviIue/ExE52lgYV8SY8uNpr59PEJFBe0OompNv9qW3u",
+    "/Kycykc/yQzBiLdKE0e1GYUa62q3RlRkX3DQawjY7N9yLq5La3fCiLDjp9kl73/H7XrkI41uTQo08ntRUDD5FZk+x+K53v1gO3h/4EkmyUnu",
+    "/LAuwwgYn3aF9B6YOGtq70miFTgg4Db87862IAgaU7ICk1jV5cAUU9aiGMO7eHXNfzeyZbwku3fMyzp8zIJ24buBValuaaJtBHR4elsFoH/u",
+    "/Kycpck5F9QlpAyfcuDLK+bzyr8R9vtvn000UfsK7ohJm7BHl/kQeVD76UpcZt/VafwV67iaVqm6JHMqSWoIW7Nzy0DxZuDLc8G2AADduyXu",
+    "/KxaeINCmVvHveaMPPNgOMFD1HtBuQeQaauXRcH+f0TjGOLV5q+MC7yBpTiyxPHZJcVR4EG7LRWL9vZ1wwPdibHVEaPxOFwaPsU/SWzdrbfu",
+    "/LAyQ/vhe8NOU+y+VE2rBOI9u/arsRsRcTt4AUTCPp4r/hvii18Zg7iPrxta9xI/wpnw3/RtFYY9LAwr4kx5cbTXz6eISKCY0OompNv9qW3u",
+]
+
+/// How often the left channel rises through zero in a second, and its peak.
+priv fn heard(pcm: [f32]) -> (f64, f64) {
+    let rises: u64 = 0
+    let peak = 0.0
+    let frames = pcm.len / 2
+    for i in 1..frames {
+        if pcm[2 * i - 2] < 0.0 && pcm[2 * i] >= 0.0 { rises += 1 }
+        peak = std.f64.max(peak, std.f64.abs(pcm[2 * i].to_f64()))
+    }
+    (rises.to_f64() * speaker.RATE.to_f64() / frames.to_f64(), peak)
+}
+
+priv fn decoded(packets: [str]) -> Vec<f32> needs { speaker.Windows } fails { speaker.Trouble, std.Malformed } {
+    let d = speaker.decoder()?
+    defer speaker.close_decoder(move d)
+    let out: Vec<f32> = []
+    for p in packets { out.append_move(speaker.decode(d, std.enc.base64_decode_vec(std.bytes.of_str(p), .Standard)?)?) }
+    out
+}
+
+test "windows_decodes_both_kinds_of_opus" {
+    provide { speaker.Native, speaker.Windows.Live } {
+        for pcm in [decoded(FIRST)?, decoded(LATER)?] {
+            // The first packet of a stream may still be settling.
+            let (hz, peak) = heard(pcm.slice(3840, pcm.len()))
+            assert hz > 425.0 && hz < 455.0
+            assert peak > 0.2 && peak < 0.3
+        }
+        assert decoded(LATER)?.len() == 8 * 960 * 2
+    }
+}
+
+test "no_packet_is_an_error" {
+    provide { speaker.Native, speaker.Windows.Live } {
+        let d = speaker.decoder()?
+        defer speaker.close_decoder(move d)
+        assert (try speaker.decode(d, [])).is_err()
+    }
+}
+
+priv fn tone(frames: u64, level: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..frames {
+        let x = (std.f64.sin(i.to_f64() * 0.0575958653) * level).to_f32()
+        out.push(x)
+        out.push(x)
+    }
+    out
+}
+
+priv fn peak(pcm: [f32]) -> f64 {
+    let most = 0.0
+    for x in pcm { most = std.f64.max(most, std.f64.abs(x.to_f64())) }
+    most
+}
+
+test "sound_that_fits_passes_unchanged" {
+    let pcm = tone(5000, 0.9)
+    let l = speaker.loud.create(1.0)
+    let out = speaker.loud.feed(mut l, pcm.slice(0, 1500), 1.0)
+    out.append_move(speaker.loud.feed(mut l, pcm.slice(1500, pcm.len()), 1.0))
+    out.append_move(speaker.loud.finish(mut l))
+    assert out == pcm
+}
+
+test "loud_sound_is_turned_down_smoothly" {
+    let quiet = tone(9600, 0.3)
+    let l = speaker.loud.create(2.0)
+    let out = speaker.loud.feed(mut l, quiet, 2.0)
+    out.append_move(speaker.loud.feed(mut l, tone(9600, 0.9), 2.0))
+    out.append_move(speaker.loud.feed(mut l, tone(48_000, 0.3), 2.0))
+    out.append_move(speaker.loud.finish(mut l))
+    assert out.len() == 2 * (9600 + 9600 + 48_000)
+    assert peak(out) <= 0.981
+    // Not touched long before the loud part, and back again long after it.
+    assert std.f64.abs(peak(out.slice(0, 16_000)) - 0.6) < 0.001
+    assert std.f64.abs(peak(out.slice(80_000, out.len())) - 0.6) < 0.001
+}
+
+test "a_new_volume_comes_gradually" {
+    let l = speaker.loud.create(1.0)
+    let flat: Vec<f32> = Vec.filled(1920, 0.5)
+    let out = speaker.loud.feed(mut l, flat, 0.5)
+    out.append_move(speaker.loud.finish(mut l))
+    for i in 1..960 { assert std.f64.abs((out[2 * i] - out[2 * i - 2]).to_f64()) < 0.001 }
+    assert std.f64.abs(out[1918].to_f64() - 0.25) < 0.001
+    assert std.f64.abs(speaker.loud.factor(-6.0206).to_f64() - 0.5) < 0.0001
+}

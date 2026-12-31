@@ -1,0 +1,20 @@
+namespace bloodlink.store_tests
+
+test "only_places_with_a_name_are_known" {
+    let w = bloodlink.store.read("archive: moonlight  sonata ")
+    assert w is .Some(x) && x.words == "moonlight  sonata" && x.place is .Archive
+    assert bloodlink.store.read("audius:rain") is .Some(x) && x.place is .Audius
+    assert bloodlink.store.read("audius:  ").is_none()
+    assert bloodlink.store.read("https://youtu.be/abc").is_none()
+    assert bloodlink.store.read("C:/music/a.mp3").is_none()
+}
+
+test "an_entry_without_a_song_is_passed_over" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/advancedsearch.php", 200, "{\"response\": {\"docs\": [{\"identifier\": \"a\"}, {\"identifier\": \"b\", \"title\": \"B\"}]}}")
+        http.ClientStubCtrl.on_get("/metadata/a/files", 200, "{\"result\": []}")
+        http.ClientStubCtrl.on_get("/metadata/b/files", 200, "{\"result\": [{\"name\": \"b.mp3\"}]}")
+        let found = bloodlink.store.find(bloodlink.store.Wanted { place: .Archive, words: "b" }, 5)?
+        assert found.len() == 1 && found[0].title == "B" && bloodlink.store.title(found[0]) == "B"
+    }
+}

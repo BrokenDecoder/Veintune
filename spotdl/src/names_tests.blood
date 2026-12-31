@@ -1,0 +1,73 @@
+/// Expected values are the literals of upstream `tests/utils/test_formatter.py`.
+namespace spotdl.file_name
+
+priv fn ropes() -> spotdl.Song {
+    spotdl.Song {
+        name: "Ropes", artists: ["Dirty Palm", "Chandler Jewels"], artist: "Dirty Palm",
+        album_name: .Some("Ropes"), album_artist: .Some("Dirty Palm"), duration: 188.0,
+        genres: .Some(["gaming edm", "melbourne bounce international"]),
+        track_number: .Some(1), isrc: .Some("GB2LD2110301"),
+        list_name: .Some("test"), list_position: .Some(5), list_length: .Some(11),
+    }
+}
+
+priv fn crazy() -> spotdl.Song {
+    spotdl.Song { name: "Crazy - Nôze Remix - Extended Club Version", artists: ["Ornette"], artist: "Ornette" }
+}
+
+priv fn named(template: str, short: bool) -> str fails { spotdl.names.BadTemplate } {
+    create(ropes(), Plan { template: template.clone(), ext: "mp3", short })?
+}
+
+test "song title joins the artists" {
+    assert spotdl.names.song_title("title", ["artist1", "artist2"]) == "artist1, artist2 - title"
+    assert spotdl.names.song_title("title", []) == "title"
+}
+
+test "sanitize drops and replaces refused characters" {
+    assert spotdl.names.sanitize("test") == "test"
+    assert spotdl.names.sanitize("test/?\\*|<>") == "test"
+    assert spotdl.names.sanitize("test\" and :") == "test' and -"
+}
+
+test "create fills templates like upstream" {
+    assert named("test", false)? == "test/Dirty Palm, Chandler Jewels - Ropes.mp3"
+    assert named("test", true)? == "test/Dirty Palm - Ropes.mp3"
+    assert named("{title} - {artist}", false)? == "Ropes - Dirty Palm.mp3"
+    assert named("{title} - {artist}", true)? == "Ropes - Dirty Palm.mp3"
+    assert named("{isrc}/", false)? == "GB2LD2110301/Dirty Palm, Chandler Jewels - Ropes.mp3"
+    assert named("{isrc}", false)? == "GB2LD2110301.mp3"
+    assert named("{isrc}.../...{title} - {artist}...", false)? == "GB2LD2110301/Ropes - Dirty Palm....mp3"
+    assert named("{list-position}/{list-length} {title} - {artist}", false)? == "05/11 Ropes - Dirty Palm.mp3"
+}
+
+test "create restricts names like upstream" {
+    let plan = Plan { template: "{artist} - {title}", ext: "mp3" }
+    assert create(crazy(), Plan { restrict: .Strict, ..plan.clone() })? == "Ornette-Crazy-Noze_Remix-Extended_Club_Version.mp3"
+    assert create(crazy(), Plan { restrict: .Ascii, ..plan.clone() })? == "Ornette - Crazy - Noze Remix - Extended Club Version.mp3"
+    assert create(crazy(), plan)? == "Ornette - Crazy - Nôze Remix - Extended Club Version.mp3"
+}
+
+test "create keeps long names within the limit" {
+    let long = ""
+    for _ in 0..40 { long.push("word word ") }
+    let song = spotdl.Song { name: long, artists: ["Someone"], artist: "Someone" }
+    let name = create(song, Plan { template: "dir/{artists} - {title}", ext: "mp3", limit: 60 })?
+    assert spotdl.names.char_count(name) <= 60
+    assert name.starts_with("Someone - word")
+    assert name.ends_with(".mp3")
+}
+
+test "song JSON round trips and nulls stay null" {
+    let songs: Vec<spotdl.Song> = [ropes()]
+    let text = std.json.encode(songs)
+    assert text.contains("\"download_url\":null")
+    let back = spotdl.parse_save_file(text)?
+    assert back[0] == ropes()
+}
+
+test "a save file that is not a list of songs is refused" {
+    assert (try spotdl.parse_save_file("{}")).is_err()
+    assert (try spotdl.parse_save_file("[{\"name\": \"x\"}]")).is_err()
+    assert (try spotdl.parse_save_file("not json")).is_err()
+}

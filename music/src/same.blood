@@ -1,0 +1,60 @@
+/// Tells whether a song found in one place is the recording that was meant in another.
+namespace music.same
+
+/// Recordings of one song differ by more than this, copies of a recording by less.
+const NEAR_MS: u64 = 4_000
+/// Words that say nothing about the song.
+const EMPTY: [str; 21] = ["official", "video", "audio", "lyrics", "lyric", "music", "visualizer", "visualiser", "hd", "hq", "4k", "mv", "remastered", "remaster", "ft", "feat", "featuring", "topic", "the", "prod", "clip"]
+/// Words that make it another recording.
+const OTHER: [str; 16] = ["remix", "cover", "live", "karaoke", "instrumental", "acoustic", "slowed", "reverb", "sped", "nightcore", "mix", "edit", "demo", "tribute", "mashup", "bootleg"]
+
+/// The words of `text` that matter, in small letters. Letters outside ASCII count as they are.
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let low = std.text.ascii_lower_str(text.replace("'", "").replace("’", ""))
+    let from: u64 = 0
+    for i in 0..low.len() + 1 {
+        let b: u8 = if i < low.len() { low.byte(i) } else { 32 }
+        if b >= 128 || (b >= 48 && b <= 57) || (b >= 97 && b <= 122) { continue }
+        if i > from && !music.among(EMPTY, low[from..i]) { out.push(low[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+priv fn has_all(all: Vec<str>, some: Vec<str>) -> bool {
+    for w in some { if !all.contains(w) { return false } }
+    true
+}
+
+/// Whether the artist's name is in `all`, also written as one word, as in the names of channels.
+priv fn names(all: Vec<str>, artist: Vec<str>) -> bool {
+    if artist.is_empty() { return false }
+    if has_all(all, artist) { return true }
+    let joined = std.text.join(artist, "")
+    for w in all { if w == joined || w == "${joined}vevo" { return true } }
+    false
+}
+
+priv fn differ(a: Vec<str>, b: Vec<str>) -> bool {
+    for w in OTHER { if a.contains(w) != b.contains(w) { return true } }
+    false
+}
+
+/// Whether `found` is the recording called `title`, whose `artist` may only be the name of a channel. It says no
+/// when in doubt: another song would be worse than none.
+pub fn is_same(title: str, artist: str, length_ms: u64, found: music.Song) -> bool {
+    if length_ms == 0 || found.length_ms == 0 { return false }
+    let apart = if found.length_ms > length_ms { found.length_ms - length_ms } else { length_ms - found.length_ms }
+    if apart > NEAR_MS { return false }
+    let (asked, theirs, by) = (words(title), words(found.title), words(found.author))
+    if theirs.is_empty() || differ(asked, theirs) { return false }
+    let all = asked.clone()
+    for w in words(artist) { all.push(w.clone()) }
+    if !has_all(all, theirs) || !names(all, by) { return false }
+    // What the title says beyond the artist has to be in the other title as well.
+    let known = theirs.clone()
+    for w in by { known.push(w.clone()) }
+    for w in words(artist) { known.push(w.clone()) }
+    has_all(known, asked)
+}

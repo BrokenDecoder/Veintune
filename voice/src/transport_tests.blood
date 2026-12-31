@@ -1,0 +1,71 @@
+namespace voice.transport_tests
+
+const TEXT: str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+
+priv fn count_up(from: u8, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..len { out.push(from + i.to_u8()) }
+    out
+}
+
+priv fn key(from: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = from + i.to_u8() }
+    out
+}
+
+// draft-irtf-cfrg-xchacha-03, section 2.2.1.
+test "hchacha20_matches_the_draft" {
+    let got = voice.transport.hchacha20(key(0), std.enc.hex_decode_vec("000000090000004a0000000031415927")?)
+    assert std.enc.hex_str(got) == "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"
+}
+
+// The same draft, appendix A.3.1.
+test "xchacha20_poly1305_matches_the_draft" {
+    let out = std.bytes.Bytes.new()
+    voice.transport.xchacha20_poly1305(
+        key(0x80), count_up(0x40, 24), std.enc.hex_decode_vec("50515253c0c1c2c3c4c5c6c7")?, std.bytes.of_str(TEXT), mut out,
+    )?
+    let got = std.enc.hex_str(out)
+    assert got.starts_with("bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb")
+    assert got.ends_with("c0875924c1c7987947deafd8780acf49")
+}
+
+test "packets_are_numbered_and_open_with_the_key" {
+    let s = voice.transport.stream(.Aes256Gcm, key(1), 0x01020304)?
+    s.sequence = 0xFFFF
+    s.timestamp = 0xFFFFFFFF
+    let first = voice.transport.packet(mut s, [9, 8, 7], 960)?
+    let second = voice.transport.packet(mut s, [6], 960)?
+    assert std.enc.hex_str(first.slice(0, 12)) == "8078ffffffffffff01020304"
+    assert std.enc.hex_str(second.slice(0, 12)) == "80780000000003bf01020304"
+    // Header, three bytes, a tag of 16 and a counter of 4.
+    assert first.len() == 12 + 3 + 16 + 4
+    assert std.enc.hex_str(second.slice(second.len() - 4, second.len())) == "00000001"
+    let plain = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key(1), [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], second.slice(0, 12), second.slice(12, second.len() - 4), mut plain)?
+    assert std.bytes.eq(plain, [6])
+}
+
+test "the_best_offered_mode_is_chosen" {
+    assert voice.transport.choose(["xsalsa20_poly1305", "aead_xchacha20_poly1305_rtpsize"]) is .Some(.XChaCha20Poly1305)
+    assert voice.transport.choose(["aead_xchacha20_poly1305_rtpsize", "aead_aes256_gcm_rtpsize"]) is .Some(.Aes256Gcm)
+    assert voice.transport.choose(["xsalsa20_poly1305"]).is_none()
+    assert (try voice.transport.stream(.Aes256Gcm, [1, 2], 1)).is_err()
+}
+
+test "discovery_reads_the_outside_address" {
+    let request = voice.transport.discovery_request(7)
+    assert request.len() == 74
+    assert std.enc.hex_str(request.slice(0, 8)) == "0001004600000007"
+    let answer = std.bytes.Bytes.new()
+    answer.push_bytes([0, 2, 0, 70, 0, 0, 0, 7])
+    answer.push_str("203.0.113.9")
+    answer.push_bytes([0; 53])
+    answer.push_u16_be(50004)
+    let .Some(got) = voice.transport.read_discovery(answer, 7) else { fail voice.codec.refused("no address") }
+    assert got.address == "203.0.113.9"
+    assert got.port == 50004
+    assert voice.transport.read_discovery(answer, 8).is_none()
+    assert voice.transport.read_discovery(request, 7).is_none()
+}

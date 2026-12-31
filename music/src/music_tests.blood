@@ -1,0 +1,163 @@
+namespace music.music_tests
+
+priv fn json(s: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(s)? }
+
+const TRACKS: str = """
+    {"data": [
+      {"id": "gated", "title": "Paid", "duration": 100, "is_streamable": true, "is_stream_gated": true},
+      {"id": "gone", "title": "Gone", "duration": 100, "is_streamable": true, "is_delete": true},
+      {"id": "off", "title": "Off", "duration": 100, "is_streamable": false},
+      {"id": "r7KVE8z", "title": "Rain", "duration": 299, "is_streamable": true, "is_stream_gated": false, "user": {"name": "Vibely"}}
+    ]}
+    """
+
+test "audius_gives_only_songs_that_may_be_streamed" {
+    let found = music.audius.read(json(TRACKS)?)?
+    assert found.len() == 1
+    assert found[0].title == "Rain" && found[0].author == "Vibely" && found[0].length_ms == 299_000
+    assert found[0].url == "https://api.audius.co/v1/tracks/r7KVE8z/stream"
+    assert (try music.audius.read(json("{\"error\": \"no\"}")?)).is_err()
+}
+
+test "the_archives_creator_may_be_a_text_a_list_or_missing" {
+    let found = music.archive.read_items(json("""
+        {"response": {"docs": [
+          {"identifier": "a", "title": "A", "creator": "One"},
+          {"identifier": "b", "title": "B", "creator": ["Two", "Three"]},
+          {"identifier": "c", "title": "C"}
+        ]}}
+        """)?)?
+    assert [i.author.clone() for i in found] == ["One", "Two", ""]
+}
+
+test "an_item_gives_each_of_its_songs_once_in_the_best_form" {
+    let item = music.archive.Item { id: "it em", title: "Album", author: "Who" }
+    let found = music.archive.read_files(json("""
+        {"result": [
+          {"name": "cover.jpg", "size": "12"},
+          {"name": "secret.mp3", "private": "true", "size": "5"},
+          {"name": "disc 1/b #2.flac", "source": "original", "size": "20000000", "length": "256.0", "track": "2/3"},
+          {"name": "disc 1/b #2.mp3", "original": "disc 1/b #2.flac", "size": "2054272", "length": "4:16", "title": "Second", "track": "2"},
+          {"name": "disc 1/b #2.ogg", "original": "disc 1/b #2.flac", "size": "9"},
+          {"name": "a_one.flac", "source": "original", "size": "90000000", "length": "100", "track": "1"},
+          {"name": "a_one.mp3", "original": "a_one.flac", "size": "3000000", "length": "100", "artist": "Guest"},
+          {"name": "a_one_64kb.mp3", "original": "a_one.flac", "size": "900000", "length": "100"},
+          {"name": "last.opus", "size": "700", "length": "10"}
+        ]}
+        """)?, item)
+    assert [s.title.clone() for s in found] == ["a one", "Second", "last"]
+    assert [s.kind.clone() for s in found] == ["mp3", "flac", "opus"]
+    assert found[0].author == "Guest" && found[1].author == "Who" && found[1].length_ms == 256_000
+    assert found[1].url == "https://archive.org/download/it%20em/disc%201/b%20%232.flac" && found[1].part == "disc 1/b #2.flac"
+    assert music.archive.address("it em/disc 1/b #2.flac") == found[1].url
+    assert music.archive.read_files(json("{\"result\": []}")?, item).is_empty()
+    let alone = music.archive.read_files(json("{\"result\": [{\"name\": \"x.mp3\"}]}")?, item)
+    assert alone.len() == 1 && alone[0].title == "Album"
+}
+
+test "lengths_come_in_two_forms" {
+    assert music.archive.length("256.78") == 256_780
+    assert music.archive.length("1:00:01") == 3_601_000
+    assert music.archive.length("") == 0
+    assert music.archive.length("-5") == 0
+    assert music.archive.length("nan") == 0
+}
+
+test "search_words_cannot_change_the_query" {
+    assert music.archive.plain("Moon) OR title:(x*") == "moon or title x"
+    assert music.archive.plain("():*") == ""
+}
+
+test "being_asked_too_often_is_said_and_not_tried_again" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/tracks/search", 429, "")
+        let why = try {
+            let _ = music.audius.search("rain", 3)?
+            "it must not succeed"
+        } catch { music.Trouble { why } => why.clone() }
+        assert why.contains("too often") && http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a_server_is_asked_with_a_token_and_never_with_the_password" {
+    // The example of the Subsonic documentation.
+    let s = music.subsonic.server("music.example.com/", "joe", "sesame", "c19b2d")?
+    assert s.token == "26719a1196d2a940705a59634eb18eab" && s.base == "https://music.example.com"
+    let at = music.subsonic.address(s, "ping", "")
+    assert at.starts_with("https://music.example.com/rest/ping?u=joe&t=26719a") && !at.contains("sesame")
+    assert (try music.subsonic.server("music.example.com", "", "x", "s")).is_err()
+}
+
+test "a_plain_connection_is_only_for_the_own_network" {
+    for (typed, base) in [
+        ("192.168.1.5:4533", "http://192.168.1.5:4533"), ("http://nas:4533/", "http://nas:4533"), ("https://a.example/music/rest", "https://a.example/music")
+        ("HTTPS://a.example", "https://a.example"), ("172.20.0.2", "http://172.20.0.2"), ("8.8.8.8", "https://8.8.8.8"), ("localhost:80", "http://localhost:80")
+    ] { assert music.subsonic.base_of(typed)? == base }
+    for bad in ["http://a.example", "http://172.32.0.1", "http://192.168.1.5.example.com", "", "https://", "https://u:p@a.example", "https://a.example/?x"] {
+        assert (try music.subsonic.base_of(bad)).is_err()
+    }
+}
+
+test "a_servers_songs_are_read_and_its_refusal_is_told" {
+    let s = music.subsonic.Server { base: "https://a.example", user: "joe", token: "t", salt: "s" }
+    let found = music.subsonic.read(s, json("""
+        {"subsonic-response": {"status": "ok", "searchResult3": {"song": [
+          {"id": "1/a", "title": "One", "artist": "Me", "duration": 302, "suffix": "FLAC", "coverArt": "mf-1"},
+          {"id": "2", "title": "Two", "suffix": "ogg"},
+          {"id": "3", "isDir": true}
+        ]}}}
+        """)?)?
+    assert found.len() == 2 && found[0].part == "flac/1/a" && found[0].length_ms == 302_000 && found[0].cover.contains("getCoverArt")
+    let (kind, at) = music.subsonic.sound(s, found[0].part)
+    assert kind == "flac" && at.ends_with("&id=1%2Fa&format=raw")
+    let (other, made) = music.subsonic.sound(s, found[1].part)
+    assert other == "mp3" && made.ends_with("&id=2&format=mp3")
+    assert music.subsonic.read(s, json("{\"subsonic-response\": {\"status\": \"ok\"}}")?)?.is_empty()
+    let why = try { let _ = music.subsonic.read(s, json("{\"subsonic-response\": {\"status\": \"failed\", \"error\": {\"message\": \"Wrong username or password\"}}}")?)?; "" } catch { music.Trouble { why } => why.clone(), _ => "" }
+    assert why.contains("Wrong username")
+    assert (try music.subsonic.read(s, json("[]")?)).is_err()
+}
+
+test "commons_gives_the_file_or_the_mp3_made_from_it" {
+    let found = music.commons.read(json("""
+        {"query": {"pages": [
+          {"index": 2, "title": "File:B tune.ogg", "videoinfo": [{"url": "https://u.test/b.ogg?utm=1", "duration": 10.5,
+            "derivatives": [{"src": "https://u.test/b.ogg.ogg"}, {"src": "https://u.test/b.ogg.mp3?utm=1"}],
+            "extmetadata": {"Artist": {"value": "<a href='x'>Müller &amp; Söhne</a>"}}}]},
+          {"index": 1, "title": "File:A.flac", "videoinfo": [{"url": "https://u.test/a.flac", "duration": 3}]},
+          {"index": 3, "title": "File:C.mid", "videoinfo": [{"url": "https://u.test/c.mid"}]}
+        ]}}
+        """)?)?
+    assert [s.title.clone() for s in found] == ["A", "B tune"]
+    assert found[1].url == "https://u.test/b.ogg.mp3" && found[1].author == "Müller & Söhne" && found[1].length_ms == 10_500
+    let why = try { let _ = music.commons.read(json("{\"error\": {\"code\": \"cirrussearch-too-busy-error\"}}")?)?; "" } catch { music.Trouble { why } => why.clone(), _ => "" }
+    assert why.contains("overloaded")
+    assert music.commons.bare("a < b") == "a" && music.commons.bare("a > b") == "a > b"
+}
+
+test "only_stations_that_can_be_played_are_shown" {
+    let id = "ef07dbb2-1176-4b09-bb87-9e841300c3cf"
+    let found = music.radio.read(json("""
+        [{"stationuuid": "ef07dbb2-1176-4b09-bb87-9e841300c3cf", "name": " Jazz ", "codec": "MP3", "hls": 0, "country": "Brazil"},
+         {"stationuuid": "ef07dbb2-1176-4b09-bb87-9e841300c3cf", "name": "List", "codec": "MP3", "hls": 1},
+         {"stationuuid": "ef07dbb2-1176-4b09-bb87-9e841300c3cf", "name": "Aac", "codec": "AAC", "hls": 0},
+         {"stationuuid": "../../x", "name": "Bad", "codec": "MP3", "hls": 0}]
+        """)?, 5)
+    assert found.len() == 1 && found[0].title == "Jazz" && found[0].part == id && found[0].author == "Brazil"
+    assert !music.radio.is_id("ef07dbb2-1176-4b09-bb87-9e841300c3c/")
+}
+
+priv fn there(title: str, author: str, length_ms: u64) -> music.Song { music.Song { title: title.clone(), author: author.clone(), length_ms, url: "" } }
+
+test "only_the_same_recording_stands_in_for_a_song" {
+    let title = "The Weeknd - Blinding Lights (Official Audio)"
+    assert music.same.is_same(title, "TheWeekndVEVO", 200_000, there("Blinding Lights", "The Weeknd", 201_000))
+    assert music.same.is_same("Blinding Lights", "The Weeknd", 200_000, there("The Weeknd - Blinding Lights", "The Weeknd", 200_000))
+    assert !music.same.is_same(title, "TheWeekndVEVO", 200_000, there("Blinding Lights", "The Weeknd", 230_000))
+    assert !music.same.is_same(title, "TheWeekndVEVO", 200_000, there("Blinding Lights", "Some Band", 200_000))
+    assert !music.same.is_same(title, "TheWeekndVEVO", 200_000, there("Blinding Lights (Remix)", "The Weeknd", 200_000))
+    assert !music.same.is_same("Blinding Lights live", "The Weeknd", 200_000, there("Blinding Lights", "The Weeknd", 200_000))
+    assert !music.same.is_same(title, "TheWeekndVEVO", 200_000, there("Lights", "The Weeknd", 200_000))
+    assert !music.same.is_same(title, "TheWeekndVEVO", 200_000, there("Blinding Lights", "The Weeknd", 0))
+    assert !music.same.is_same("", "", 200_000, there("", "", 200_000))
+}

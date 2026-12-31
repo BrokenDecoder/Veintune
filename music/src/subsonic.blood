@@ -1,0 +1,116 @@
+/// The listener's own music server, or any other that speaks OpenSubsonic: Navidrome, Gonic, Funkwhale and more.
+namespace music.subsonic
+
+const WHOSE: str = "your music server"
+const VERSION: str = "1.16.1"
+/// Kinds that are fetched as they are; the server turns others into MP3.
+const AS_IS: [str; 7] = ["mp3", "flac", "opus", "m4a", "aac", "wav", "wma"]
+const AS_MP3: str = "to-mp3"
+
+/// Who asks which server. The password itself is not kept: `token` is made from it and `salt`. It opens the
+/// server all the same, so it is a secret too.
+@derive(Eq)
+pub struct Server { pub base: str, pub user: str, pub token: str, pub salt: str }
+
+/// Whether `host` is in the listener's own network, where a plain connection will do.
+fn is_home(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host)
+    if h == "localhost" || h == "[::1]" || !h.contains(".") && !h.contains(":") || h.ends_with(".local") || h.ends_with(".lan") || h.ends_with(".home.arpa") { return true }
+    let nums: Vec<u64> = []
+    for part in h.split(".") { nums.push(part.parse_u64() catch { std.Malformed { .. } | std.Overflow { .. } => return false }) }
+    if nums.len() != 4 { return false }
+    match nums[0] {
+        10 | 127 => true,
+        192 => nums[1] == 168,
+        172 => nums[1] >= 16 && nums[1] < 32,
+        // Tailscale and the like.
+        100 => nums[1] >= 64 && nums[1] < 128,
+        _ => false,
+    }
+}
+
+/// The host in `host:port/path`.
+priv fn host_of(rest: str) -> str {
+    let place = rest.split("/")[0]
+    if place.starts_with("[") { return "${place.split("]")[0]}]" }
+    place.split(":")[0].clone()
+}
+
+/// The start of every address on the server. Without `https://` or `http://` the fitting one is chosen, and
+/// a plain connection is refused outside the listener's own network, as anyone on the way could read the secret.
+fn base_of(address: str) -> str fails { music.Trouble } {
+    let a = address.trim().clone()
+    let low = std.text.ascii_lower_str(a)
+    let is_plain = low.starts_with("http://")
+    let rest = if is_plain { a[7..a.len()].clone() } else if low.starts_with("https://") { a[8..a.len()].clone() } else { a.clone() }
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if rest.ends_with("/rest") { rest = rest[0..rest.len() - 5].clone() }
+    let host = host_of(rest)
+    if host.is_empty() || rest.contains("@") || rest.contains("?") || rest.contains("#") || rest.contains(" ") { fail music.trouble("this is not the address of a server") }
+    if is_plain && !is_home(host) { fail music.trouble("outside your own network the address has to start with https://") }
+    if is_plain || (!low.starts_with("https://") && is_home(host)) { "http://$rest" } else { "https://$rest" }
+}
+
+priv fn hex(sum: [u8; 16]) -> str {
+    let all: Vec<u8> = []
+    for b in sum { all.push(b) }
+    std.text.to_hex(all)
+}
+
+/// `salt` should be new and random each time.
+pub fn server(address: str, user: str, password: str, salt: str) -> Server fails { music.Trouble } {
+    if user.trim().is_empty() || password.is_empty() { fail music.trouble("the name or the password is missing") }
+    let token = hex(std.crypto.md5(std.bytes.of_str("$password$salt")))
+    Server { base: base_of(address)?, user: user.trim().clone(), token, salt: salt.clone() }
+}
+
+fn address(s: Server, what: str, more: str) -> str {
+    "${s.base}/rest/$what?u=${music.escaped(s.user)}&t=${s.token}&s=${music.escaped(s.salt)}&v=$VERSION&c=bloodlink&f=json$more"
+}
+
+/// The inside of an answer, unless it tells of a failure.
+fn inside(answer: std.json.Value) -> std.json.Value fails { music.Trouble } {
+    let .Some(r) = answer.get_view("subsonic-response") else { fail music.trouble("there is no Subsonic server at this address") }
+    if music.word(r, "status") == "ok" { return r.to_owned() }
+    let why = if r.get_view("error") is .Some(e) { music.word(e, "message") } else { "" }
+    fail music.trouble(if why.is_empty() { "$WHOSE refused" } else { "$WHOSE says: $why" })
+}
+
+/// `KIND/ID`, from which `sound` makes an address.
+priv fn id_of(song: std.json.Value) -> str {
+    let kind = std.text.ascii_lower_str(music.word(song, "suffix"))
+    "${if music.among(AS_IS, kind) { kind } else { AS_MP3 }}/${music.word(song, "id")}"
+}
+
+fn read(s: Server, answer: std.json.Value) -> Vec<music.Song> fails { music.Trouble } {
+    let r = inside(answer)?
+    // Servers leave the list out when nothing fits.
+    let .Some(found) = r.get_view("searchResult3") else { return [] }
+    let .Some(songs) = found.get_view("song") else { return [] }
+    let out: Vec<music.Song> = []
+    for i in 0..songs.len() {
+        let .Some(t) = songs.at_view(i) else { break }
+        if music.word(t, "id").is_empty() || music.is_on(t, "isDir") || music.is_on(t, "isVideo") { continue }
+        let art = music.word(t, "coverArt")
+        out.push(music.Song {
+            title: music.word(t, "title"), author: music.word(t, "artist"), length_ms: music.seconds(t, "duration"), url: "", part: id_of(t),
+            cover: if art.is_empty() { "" } else { address(s, "getCoverArt", "&id=${music.escaped(art)}&size=400") },
+        })
+    }
+    out
+}
+
+/// Whether the server lets the listener in.
+pub fn check(s: Server) needs { http.Client } fails { music.Trouble } { let _ = inside(music.ask(address(s, "ping", ""), WHOSE)?)? }
+
+pub fn search(s: Server, words: str, count: u64) -> Vec<music.Song> needs { http.Client } fails { music.Trouble } {
+    let more = "&query=${music.escaped(words)}&songCount=$count&albumCount=0&artistCount=0"
+    read(s, music.ask(address(s, "search3", more), WHOSE)?)?
+}
+
+/// A song's kind and address, from the `part` that a search told.
+pub fn sound(s: Server, part: str) -> (str, str) {
+    let at = part.split("/")[0].clone()
+    let id = music.escaped(part[std.num.min(at.len() + 1, part.len())..part.len()])
+    if at == AS_MP3 { ("mp3", address(s, "stream", "&id=$id&format=mp3")) } else { (at.clone(), address(s, "stream", "&id=$id&format=raw")) }
+}

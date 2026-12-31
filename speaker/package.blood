@@ -1,0 +1,8 @@
+Package {
+    name: "speaker"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["bl_*"]
+        windows: Link { c_sources: ["c/windows.c", "c/files.c", "c/growing.c"], libs: ["mfplat", "mfreadwrite", "mfuuid", "ole32", "propsys", "winmm"] }
+    }
+}

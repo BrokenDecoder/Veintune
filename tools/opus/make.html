@@ -1,0 +1,86 @@
+<!doctype html><meta charset="utf-8"><pre id="out"></pre><script>
+// Encodes made-up sound with the browser's own Opus library and decodes it with the same one, or decodes the packets at /jobs.
+const RATE = 48000, SECONDS = 2;
+function sound(kind, channels) {
+  const n = RATE * SECONDS, out = new Float32Array(n * channels);
+  let seed = 1, low = 0;
+  for (let i = 0; i < n; i++) {
+    const t = i / RATE;
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    const noise = seed / 1073741824 - 1;
+    let l, r;
+    if (kind === "speech") {
+      const f = 120 + 30 * Math.sin(2 * Math.PI * 1.3 * t), beat = Math.max(0, Math.sin(2 * Math.PI * 2.5 * t));
+      let v = 0;
+      for (let h = 1; h < 25; h++) v += Math.sin(2 * Math.PI * h * f * t) / h * (1 + Math.cos(h * 0.7 + 3 * t));
+      low += 0.3 * (noise - low);
+      l = 0.12 * v * beat + 0.1 * low * (1 - beat); r = 0.7 * l + 0.03 * noise * beat;
+    } else {
+      const hit = Math.exp(-((t * 4) % 1) * 12);
+      l = 0.25 * Math.sin(2 * Math.PI * 440 * t) + 0.15 * Math.sin(2 * Math.PI * 1320 * t + 1) + 0.3 * noise * hit;
+      r = 0.25 * Math.sin(2 * Math.PI * 554 * t) + 0.1 * Math.sin(2 * Math.PI * 5000 * t) - 0.2 * noise * hit;
+    }
+    if (t > 1.4 && t < 1.5) { l = 0; r = 0; }
+    if (channels === 1) out[i] = l; else { out[2 * i] = l; out[2 * i + 1] = r; }
+  }
+  return out;
+}
+const b64 = u8 => { let s = ""; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };
+async function encode(kind, channels, bitrate, opus) {
+  const packets = [];
+  let bad = null;
+  const enc = new AudioEncoder({ error: e => { bad = e; }, output: c => { const b = new Uint8Array(c.byteLength); c.copyTo(b); packets.push(b); } });
+  enc.configure({ codec: "opus", sampleRate: RATE, numberOfChannels: channels, bitrate, opus });
+  const all = sound(kind, channels);
+  enc.encode(new AudioData({ format: "f32", sampleRate: RATE, numberOfFrames: all.length / channels, numberOfChannels: channels, timestamp: 0, data: all }));
+  await enc.flush();
+  if (bad) throw bad;
+  return packets;
+}
+async function decode(packets) {
+  const pcm = [];
+  let bad = null;
+  const dec = new AudioDecoder({ error: e => { bad = e; }, output: a => {
+    const f = new Float32Array(a.numberOfFrames * a.numberOfChannels); a.copyTo(f, { planeIndex: 0, format: "f32" }); pcm.push(f); a.close(); } });
+  dec.configure({ codec: "opus", sampleRate: RATE, numberOfChannels: 2 });
+  packets.forEach((p, i) => dec.decode(new EncodedAudioChunk({ type: "key", timestamp: i * 20000, data: p })));
+  await dec.flush();
+  if (bad) throw bad;
+  const whole = new Int16Array(pcm.reduce((n, f) => n + f.length, 0));
+  let at = 0;
+  for (const f of pcm) for (const v of f) whole[at++] = Math.max(-32768, Math.min(32767, Math.round(v * 32768)));
+  return b64(new Uint8Array(whole.buffer));
+}
+(async () => {
+  const out = [], made = {};
+  const keep = async (name, make) => {
+    try { const packets = made[name] = await make(); out.push({ name, packets: packets.map(b64), pcm: await decode(packets) }); } catch (e) { out.push({ name, error: String(e) }); }
+  };
+  const add = (name, ...a) => keep(name, () => encode(...a));
+  const jobs = await (await fetch("/jobs")).json();
+  if (jobs.length) {
+    for (const j of jobs) await keep(j.name, async () => j.packets.map(p => Uint8Array.from(atob(p), c => c.charCodeAt(0))));
+    await fetch("/done", { method: "POST", body: JSON.stringify(out) });
+    return;
+  }
+  const us = ms => ms * 1000;
+  await add("music_128", "music", 2, 128000, { application: "audio", frameDuration: us(20), signal: "music" });
+  await add("music_64_mono", "music", 1, 64000, { application: "audio", frameDuration: us(20), signal: "music" });
+  await add("music_32", "music", 2, 32000, { application: "lowdelay", frameDuration: us(20) });
+  await add("music_96_10ms", "music", 2, 96000, { application: "lowdelay", frameDuration: us(10) });
+  await add("music_96_5ms", "music", 2, 96000, { application: "lowdelay", frameDuration: us(5) });
+  await add("music_128_2ms", "music", 2, 128000, { application: "lowdelay", frameDuration: 2500 });
+  await add("speech_8", "speech", 1, 8000, { application: "voip", frameDuration: us(20), signal: "voice" });
+  await add("speech_12", "speech", 1, 12000, { application: "voip", frameDuration: us(20), signal: "voice" });
+  await add("speech_20", "speech", 1, 20000, { application: "voip", frameDuration: us(60), signal: "voice" });
+  await add("speech_24_stereo", "speech", 2, 24000, { application: "voip", frameDuration: us(20), signal: "voice" });
+  await add("speech_18_10ms", "speech", 1, 18000, { application: "voip", frameDuration: us(10), signal: "voice" });
+  await add("hybrid_32", "speech", 1, 32000, { application: "voip", frameDuration: us(20), signal: "voice" });
+  await add("hybrid_48_stereo", "speech", 2, 48000, { application: "voip", frameDuration: us(20), signal: "voice" });
+  await add("speech_8_long", "speech", 1, 8000, { application: "voip", frameDuration: us(40), signal: "voice" });
+  await add("speech_10_stereo", "speech", 2, 14000, { application: "voip", frameDuration: us(20), signal: "voice" });
+  await keep("switches", async () => ["speech_12", "music_128", "hybrid_32", "speech_8", "music_64_mono", "hybrid_48_stereo", "speech_12"].flatMap((n, i) => made[n].slice(10 * i, 10 * i + 10)));
+  for (const kind of ["music", "speech"]) out.push({ name: kind, source: b64(new Uint8Array(sound(kind, 2).buffer)) });
+  await fetch("/done", { method: "POST", body: JSON.stringify(out) });
+})();
+</script>

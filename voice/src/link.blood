@@ -1,0 +1,236 @@
+/// One connection to a voice server: the gateway's socket, and UDP for the sound.
+namespace voice.link
+
+const NS_PER_MS: u64 = 1_000_000
+const SEND_NS: u64 = 5_000_000_000
+const CLOSE_MS: u64 = 500
+/// How often, and how many times, to ask how we look from outside.
+const ASK_EVERY_MS: u64 = 1000
+const MAX_ASKS: u64 = 5
+/// Keeps the way through routers open while nothing plays.
+const KEEPALIVE_MS: u64 = 5000
+const MAX_DATAGRAM: u64 = 2048
+/// Gateway messages handled in one go.
+const MAX_EVENTS: u64 = 64
+/// What a browser reports for a connection that just ended.
+const ABNORMAL: u16 = 1006
+
+/// The connection is over.
+pub struct Lost { code: u16, reason: str, by_remote: bool }
+
+@derive(Copy)
+priv struct Asking { at: u64, count: u64 }
+
+pub struct Link {
+    gate: voice.gateway.Gate,
+    conn: http.WsConn,
+    /// The UDP socket, as a raw descriptor, and whom it talks to.
+    udp: Option<i32>,
+    peer: Option<std.sys.SocketAddr>,
+    asking: Option<Asking>,
+    keepalive: u64,
+    beats: u64,
+    /// Things worth a line in the log.
+    notes: Vec<str>,
+}
+
+priv fn lost(why: str) -> Lost { Lost { code: ABNORMAL, reason: why.clone(), by_remote: false } }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / NS_PER_MS }
+
+/// The gateway's address. `local` allows a plain connection to a private address, for tests.
+priv fn url(endpoint: str, local: bool) -> str fails { Lost } {
+    for b in std.bytes.of_str(endpoint) {
+        let c = b.to_u64()
+        let fine = (c >= 48 && c <= 58) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 45 || c == 46
+        if !fine { fail lost("the voice endpoint is not a host name") }
+    }
+    if local { "ws://$endpoint/?v=8" } else { "wss://$endpoint/?v=8" }
+}
+
+priv fn dial(endpoint: str, local: bool) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { Lost } {
+    let config = http.WsDialConfig { allow_insecure: local, allow_private_ips: local }
+    let to = url(endpoint, local)?
+    http.WsConn.connect(to, [], .None, config) catch { e => fail lost("cannot connect to the voice gateway: $e") }
+}
+
+/// Connects and joins.
+pub fn open(move place: voice.gateway.Place, local: bool) -> Link needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { Lost } {
+    let gate = voice.gateway.create(move place) catch { voice.codec.Refused { why } => fail lost(why) }
+    let conn = dial(gate.place.endpoint, local)?
+    let l = Link { gate, conn: move conn, udp: .None, peer: .None, asking: .None, keepalive: 0, beats: 0, notes: [] }
+    let sent = try act(mut l, voice.gateway.identify(l.gate))
+    match move sent {
+        .Ok(_) => l,
+        .Err(e) => {
+            close(move l)
+            fail e
+        },
+    }
+}
+
+/// Connects again after a drop and carries on; the sound keeps its keys and its socket.
+pub fn resume(move l: Link, local: bool) -> Link needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { Lost } {
+    let Link { gate, conn, udp, peer, asking, keepalive, beats, notes } = move l
+    http.WsConn.abort(move conn)
+    let dialled = try dial(gate.place.endpoint, local)
+    match move dialled {
+        .Err(e) => {
+            close_udp(udp)
+            fail e
+        },
+        .Ok(fresh) => {
+            gate.next_beat = .None
+            gate.beat_sent = .None
+            gate.ping = -1
+            let again = Link { gate, conn: move fresh, udp, peer, asking, keepalive, beats, notes }
+            let sent = try act(mut again, voice.gateway.resume(again.gate))
+            match move sent {
+                .Ok(_) => again,
+                .Err(e) => {
+                    close(move again)
+                    fail e
+                },
+            }
+        },
+    }
+}
+
+priv fn close_udp(udp: Option<i32>) needs { std.sys.Net } {
+    let .Some(raw) = udp else { return }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Leaves.
+pub fn close(move l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let Link { conn, udp, .. } = move l
+    close_udp(udp)
+    http.WsConn.close(move conn, .Status { code: 1000, reason: "" }, CLOSE_MS)
+}
+
+/// Opens the UDP socket and starts asking how we look from outside.
+priv fn discover(mut l: Link, address: str, port: u64) needs { std.sys.Net } fails { Lost } {
+    if port == 0 || port > std.u16.MAX.to_u64() { fail lost("the voice server gave a wrong port") }
+    let peer = std.sys.SocketAddr.parse_ip(address, port.to_u16()) catch { std.Malformed { .. } => fail lost("the voice server gave a wrong address") }
+    close_udp(l.udp)
+    l.udp = .None
+    let opened = try {
+        let fd = std.sys.Net.socket(peer.family(), .Datagram)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.os.into_raw(move fd)
+    } catch { e => fail lost("cannot open UDP: $e") }
+    l.udp = .Some(opened)
+    l.peer = .Some(peer)
+    l.asking = .Some(Asking { at: 0, count: 0 })
+}
+
+/// Sends one datagram. One that does not go out is lost, as on any network.
+priv fn send(l: Link, bytes: [u8]) needs { std.sys.Net } {
+    let .Some(raw) = l.udp else { return }
+    let .Some(peer) = l.peer else { return }
+    let fd = std.os.from_raw(raw)
+    let _ = std.sys.Net.send_to(fd, peer, bytes) catch { std.sys.IoError { .. } => 0 }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// The next datagram from the voice server, if one waits.
+priv fn receive(l: Link) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
+    let .Some(raw) = l.udp else { return .None }
+    let buf = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(raw)
+    let from: Option<std.sys.SocketAddr> = try { .Some(std.sys.Net.recv_from(fd, mut buf, MAX_DATAGRAM)?.addr) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move fd)
+    if from is .Some(f) && l.peer is .Some(p) && f == p { .Some(buf) } else { .None }
+}
+
+/// Does one thing the gateway conversation asks for.
+priv fn act(mut l: Link, what: voice.gateway.Do) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Lost } {
+    let deadline = std.sys.Clock.now() + SEND_NS
+    match what {
+        .Text { text } => http.WsConn.send_text(mut l.conn, text, deadline) catch { e => fail lost("the voice gateway is gone: $e") },
+        .Binary { bytes } => http.WsConn.send_binary(mut l.conn, bytes, deadline) catch { e => fail lost("the voice gateway is gone: $e") },
+        .Discover { address, port, ssrc: _ } => discover(mut l, address, port)?,
+        .Note { why } => l.notes.push(why.clone()),
+    }
+}
+
+/// The next message, waiting until `deadline`.
+priv fn hear(mut l: Link, deadline: u64) -> Option<http.WsEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Lost } {
+    try {
+        let .Some(ev) = http.WsConn.next_event(mut l.conn, deadline)? else { fail lost("the voice gateway is gone") }
+        .Some(ev)
+    } catch {
+        http.WsConnError.Transport(.Timeout) => .None,
+        http.WsConnError.Transport(.Network { err: std.sys.IoError { kind: .TimedOut, .. } }) => .None,
+        http.WsConnError.Transport(e) => fail lost("the voice gateway is gone: $e"),
+        http.WsConnError.Protocol(e) => fail lost("the voice gateway broke the protocol: $e"),
+        _ => ?,
+    }
+}
+
+priv fn on_event(mut l: Link, ev: http.WsEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Lost } {
+    let now = now_ms()
+    let todo: Vec<voice.gateway.Do> = try {
+        match ev {
+            .Message(.Text(t)) => voice.gateway.on_text(mut l.gate, t, now)?,
+            .Message(.Binary(b)) => voice.gateway.on_binary(mut l.gate, b),
+            .Closed(.Clean(.Status { code, reason })) => fail Lost { code: code, reason: reason.clone(), by_remote: true },
+            .Closed(_) => fail Lost { code: ABNORMAL, reason: "", by_remote: true },
+            _ => [],
+        }
+    } catch {
+        voice.codec.Refused { why } => fail lost(why),
+        _ => ?,
+    }
+    for t in todo { act(mut l, t)? }
+}
+
+/// Asks for our outside address until it is known, then tells the gateway.
+priv fn find_outside(mut l: Link, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Lost } {
+    let .Some(a) = l.asking else { return }
+    while receive(l) is .Some(bytes) {
+        if voice.transport.read_discovery(bytes, l.gate.ssrc) is .Some(seen) {
+            l.asking = .None
+            return act(mut l, voice.gateway.select(l.gate, seen))?
+        }
+    }
+    if a.count > 0 && now < a.at + ASK_EVERY_MS { return }
+    if a.count == MAX_ASKS { fail lost("the voice server does not answer over UDP") }
+    send(l, voice.transport.discovery_request(l.gate.ssrc))
+    l.asking = .Some(Asking { at: now, count: a.count + 1 })
+}
+
+/// Handles what comes in and what is due, waiting for messages until `deadline`.
+pub fn turn(mut l: Link, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Lost } {
+    let now = now_ms()
+    if voice.gateway.is_silent(l.gate, now) { fail lost("the voice gateway stopped answering") }
+    if voice.gateway.tick(mut l.gate, now) is .Some(beat) { act(mut l, beat)? }
+    find_outside(mut l, now)?
+    if l.peer.is_some() && l.asking.is_none() && now >= l.keepalive + KEEPALIVE_MS {
+        let beat: Vec<u8> = []
+        beat.push_u64_be(l.beats)
+        send(l, beat)
+        l.beats += 1
+        l.keepalive = now
+        while receive(l).is_some() {}
+    }
+    let until = deadline
+    for _ in 0..MAX_EVENTS {
+        let .Some(ev) = hear(mut l, until)? else { return }
+        on_event(mut l, ev)?
+        until = std.sys.Clock.now()
+    }
+}
+
+/// Whether sound can be sent.
+pub fn is_ready(l: Link) -> bool { l.gate.stream.is_some() && l.asking.is_none() }
+
+/// Sends one Opus packet; `false` when the call cannot carry it yet.
+pub fn play(mut l: Link, opus: [u8], samples: u64) -> bool needs { std.sys.Net } fails { Lost } {
+    let packet = voice.gateway.audio(mut l.gate, opus, samples) catch { voice.codec.Refused { why } => fail lost(why) }
+    let .Some(bytes) = packet else { return false }
+    send(l, bytes)
+    true
+}

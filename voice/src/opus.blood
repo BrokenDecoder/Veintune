@@ -1,0 +1,81 @@
+/// Reading Opus packets just enough to pace them (RFC 6716 section 3.1). They are never re-encoded.
+namespace voice.opus
+
+/// What to send for a moment without sound.
+pub const SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE]
+/// Samples in a second; Opus always counts at this rate.
+pub const RATE: u64 = 48_000
+/// Samples in the usual 20 ms.
+pub const USUAL_SAMPLES: u64 = 960
+/// The longest packet allowed: 120 ms.
+const MAX_SAMPLES: u64 = 5760
+
+/// How many samples a packet lasts; nothing when it is not Opus.
+pub fn samples(packet: [u8]) -> Option<u64> {
+    if packet.len == 0 { return .None }
+    let config = packet[0].to_u64() >> 3
+    let each = if config < 12 {
+        // Speech: 10, 20, 40 or 60 ms.
+        if config & 3 == 3 { 2880 } else { 480 << (config & 3) }
+    } else if config < 16 {
+        480 << (config & 1)
+    } else {
+        // Music: 2.5, 5, 10 or 20 ms.
+        120 << (config & 3)
+    }
+    let count: u64 = match packet[0] & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => {
+            if packet.len < 2 { return .None }
+            (packet[1] & 0x3F).to_u64()
+        },
+    }
+    let total = each * count
+    if total == 0 || total > MAX_SAMPLES { return .None }
+    .Some(total)
+}
+
+/// What a file says about its sound: samples to pass over at the start, the place in samples where
+/// it ends (as Ogg says it) or how many to drop at the end (as WebM does), and the change in
+/// loudness that it asks for, in 256ths of a decibel.
+@derive(Copy)
+pub struct Notes { skip: u64 = 0, end: Option<u64> = .None, trim: u64 = 0, gain: i64 = 0 }
+
+const HEAD_LEN: u64 = 19
+/// Tags aim at -23 LUFS; music players use -18, which is 5 dB louder.
+const TAG_OFFSET: i64 = 1280
+const GAIN_TAG: str = "R128_TRACK_GAIN="
+const MAX_TAGS: u64 = 1000
+
+/// Reads the `OpusHead` packet (RFC 7845 section 5.1).
+pub fn read_head(mut n: Notes, p: [u8]) {
+    if p.len < HEAD_LEN || !std.bytes.starts_with(p, std.bytes.of_str("OpusHead")) { return }
+    n.skip = p[10].to_u64() | (p[11].to_u64() << 8)
+    let raw = (p[16].to_u64() | (p[17].to_u64() << 8)).to_i64()
+    n.gain = if raw >= 0x8000 { raw - 0x10000 } else { raw }
+}
+
+priv fn size_at(p: [u8], at: u64) -> Option<u64> {
+    if at + 4 > p.len { return .None }
+    .Some(p[at].to_u64() | (p[at + 1].to_u64() << 8) | (p[at + 2].to_u64() << 16) | (p[at + 3].to_u64() << 24))
+}
+
+/// Reads a song's own loudness out of the `OpusTags` packet, when it is there (section 5.2).
+pub fn read_tags(mut n: Notes, p: [u8]) {
+    if !std.bytes.starts_with(p, std.bytes.of_str("OpusTags")) { return }
+    let .Some(vendor) = size_at(p, 8) else { return }
+    let .Some(count) = size_at(p, 12 + vendor) else { return }
+    let at = 16 + vendor
+    for _ in 0..std.num.min(count, MAX_TAGS) {
+        let .Some(len) = size_at(p, at) else { return }
+        if at + 4 + len > p.len { return }
+        let raw = p[at + 4..at + 4 + len].to_vec()
+        at += 4 + len
+        let tag = std.text.from_utf8(raw) catch { std.Malformed { .. } => continue }
+        if !std.text.ascii_lower_str(tag).starts_with(std.text.ascii_lower_str(GAIN_TAG)) { continue }
+        let value = std.num.parse_i64(tag[GAIN_TAG.len()..tag.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return }
+        if value >= -32768 && value <= 32767 { n.gain += value + TAG_OFFSET }
+        return
+    }
+}

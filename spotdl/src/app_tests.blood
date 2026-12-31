@@ -1,0 +1,113 @@
+namespace spotdl.app
+
+/// Answers yt-dlp and ffmpeg calls with fixed results, writing the files they would write.
+layer spotdl.runner.Runner.Fake: spotdl.runner.Runner needs { std.sys.Fs } {
+    fn run(program: str, args: Vec<str>, _extra_env: Vec<str>) -> std.sys.Output fails { std.sys.IoError } {
+        let last = args[args.len() - 1].clone()
+        let code: u8 = if program == "broken" { 1 } else { 0 }
+        if program == "yt-dlp" && last.starts_with("ytsearch10:") { return done(0, search_reply(last)) }
+        if program == "yt-dlp" {
+            std.sys.Fs.write("/tmp-audio.webm", std.bytes.of_str("audio"))?
+            return done(0, "{\"id\":\"right\",\"ext\":\"webm\",\"abr\":129.4,\"filepath\":\"/tmp-audio.webm\"}\n")
+        }
+        std.sys.Fs.write(last, std.bytes.of_str(std.text.join(args, " ")))?
+        done(code, "")
+    }
+}
+
+priv fn done(code: u8, stdout: str) -> std.sys.Output {
+    std.sys.Output { status: .Code(code), stdout: stdout.clone(), stderr: "first\nboom\n" }
+}
+
+priv fn search_reply(query: str) -> str {
+    if query.contains("broken") { return "not JSON" }
+    if !query.contains("ropes") { return "" }
+    "{\"id\":\"wrong\",\"title\":\"Dirty Palm - Ropes (Remix)\",\"duration\":300,\"uploader\":\"X\",\"view_count\":9}\n{\"id\":\"right\",\"title\":\"Dirty Palm - Ropes\",\"duration\":188,\"uploader\":\"Dirty Palm\",\"view_count\":5}\n"
+}
+
+priv fn ropes(name: str) -> spotdl.Song {
+    spotdl.Song {
+        name: name.clone(), artists: ["Dirty Palm"], artist: "Dirty Palm", genres: .Some([]), disc_count: .Some(1),
+        tracks_count: .Some(1), track_number: .Some(1), album_id: .Some("b"), album_artist: .Some("Dirty Palm"),
+        duration: 188.0, url: "https://open.spotify.com/track/$name", list_name: .Some("Mix"),
+    }
+}
+
+/// Parses `words`, saves two songs to `/in.spotdl` and runs the command.
+priv fn run_words(words: Vec<str>) -> u8 needs { spotdl.runner.Runner, spotdl.spotify.Catalog, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError, cli.Usage, std.sys.IoError } {
+    let songs: Vec<spotdl.Song> = [ropes("Ropes"), ropes("Unknown")]
+    std.sys.write_text("/in.spotdl", std.json.encode(songs))?
+    run(cli.parse<Options>(words)?)?
+}
+
+test "download matches, converts, tags and records songs" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, spotdl.runner.Runner.Fake, spotdl.spotify.Catalog.Missing } {
+        let words: Vec<str> = ["download", "/in.spotdl", "--output", "/out/{title}", "--archive", "/seen.txt", "--m3u", "/{list}", "--save-file", "/out.spotdl"]
+        assert run_words(words)? == 1
+        let made = std.sys.Fs.read_text("/out/Ropes.mp3")?
+        assert made.contains("-b:a 128k")
+        assert made.contains("title=Ropes")
+        assert !std.sys.Fs.exists("/tmp-audio.webm")?
+        assert std.sys.Fs.read_text("/seen.txt")? == "https://open.spotify.com/track/Ropes\n"
+        assert std.sys.Fs.read_text("/Mix.m3u8")? == "#EXTM3U\n#EXTINF:188,Dirty Palm - Ropes\n/out/Ropes.mp3\n"
+        let saved = spotdl.parse_save_file(std.sys.Fs.read_text("/out.spotdl")?)?
+        assert saved[0].download_url == .Some("https://www.youtube.com/watch?v=right")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no match found for Dirty Palm - Unknown")
+    }
+}
+
+test "a finished file is skipped and a failed one is removed" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, spotdl.runner.Runner.Fake, spotdl.spotify.Catalog.Missing } {
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/out/Ropes.mp3", "old")?
+        assert run_words(["/in.spotdl", "--output", "/out/{title}"])? == 1
+        assert std.sys.Fs.read_text("/out/Ropes.mp3")? == "old"
+        assert run_words(["/in.spotdl", "--output", "/out/{title}", "--overwrite", "force", "--ffmpeg", "broken"])? == 1
+        assert !std.sys.Fs.exists("/out/Ropes.mp3")?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("broken failed")
+    }
+}
+
+test "url and save write to standard output" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, spotdl.runner.Runner.Fake, spotdl.spotify.Catalog.Missing } {
+        assert run_words(["url", "/in.spotdl"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "https://www.youtube.com/watch?v=right\n"
+        assert run_words(["save", "/in.spotdl", "--save-file", "-"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("        \"name\": \"Ropes\",\n")
+    }
+}
+
+test "bad options and missing credentials are reported" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, spotdl.runner.Runner.Fake, spotdl.spotify.Catalog.Missing } {
+        let unknown_format: Option<u8> = try run(cli.parse<Options>(["x", "--format", "exe"])?)
+        assert unknown_format.is_none()
+        let no_query: Option<u8> = try run(cli.parse<Options>([])?)
+        assert no_query.is_none()
+        assert run(cli.parse<Options>(["some song"])?)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("SPOTIFY_CLIENT_ID")
+    }
+}
+
+test "save keeps an address the song already has" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, spotdl.runner.Runner.Fake, spotdl.spotify.Catalog.Missing } {
+        let query = "https://www.youtube.com/watch?v=mine|https://open.spotify.com/track/t1"
+        for preload in [false, true] {
+            let words: Vec<str> = ["save", query.clone(), "--save-file", "/kept.spotdl"]
+            if preload { words.push("--preload") }
+            assert run(cli.parse<Options>(words)?)? == 0
+            let saved = spotdl.parse_save_file(std.sys.Fs.read_text("/kept.spotdl")?)?
+            assert saved[0].download_url == .Some("https://www.youtube.com/watch?v=mine")
+        }
+    }
+}
+
+test "one failed lookup does not stop the others" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, spotdl.runner.Runner.Fake, spotdl.spotify.Catalog.Missing } {
+        let songs: Vec<spotdl.Song> = [ropes("Broken"), ropes("Ropes")]
+        std.sys.write_text("/two.spotdl", std.json.encode(songs))?
+        assert run(cli.parse<Options>(["url", "/two.spotdl"])?)? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "https://www.youtube.com/watch?v=right\n"
+        assert run(cli.parse<Options>(["save", "/two.spotdl", "--preload", "--save-file", "/both.spotdl"])?)? == 1
+        assert spotdl.parse_save_file(std.sys.Fs.read_text("/both.spotdl")?)?.len() == 2
+    }
+}

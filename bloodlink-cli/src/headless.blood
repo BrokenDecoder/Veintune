@@ -1,0 +1,103 @@
+/// The smallest program around the engine: it searches one place, plays the first song it finds and prints
+/// the news. `headless PLACE STOP_AFTER_MS WORDS...`, with `youtube`, `audius`, `archive`, `commons`, `radio`,
+/// `server` or `file` as the place. BLOODLINK_SERVER, BLOODLINK_USER and BLOODLINK_PASSWORD tell the server. It is silent: it shows how to embed the engine, and serves to try it for real.
+namespace bloodlink_cli.headless
+
+const USAGE: str = "usage: headless youtube|audius|archive|commons|radio|server|file STOP_AFTER_MS WORDS..."
+
+priv fn place(name: str) -> Option<bloodlink.engine.Place> {
+    match name {
+        "youtube" => .Some(.YouTube),
+        "audius" => .Some(.Audius),
+        "archive" => .Some(.Archive),
+        "commons" => .Some(.Commons),
+        "radio" => .Some(.Radio),
+        "server" => .Some(.Server),
+        "file" => .Some(.File),
+        _ => .None,
+    }
+}
+
+priv fn mood(m: bloodlink.playback.Mood) -> str {
+    match m { .Playing => "playing", .Paused => "paused", .Loading => "loading", .NoDevice => "no device" }
+}
+
+/// Reads the news until the song is over or was heard for `most` milliseconds; answers with the exit code.
+priv fn follow(orders: std.sync.Channel<bloodlink.engine.Order>, news: std.sync.Channel<bloodlink.engine.News>, most: u64) -> u8 needs { std.sys.Stdio } {
+    loop {
+        let n = news.recv() catch { std.sync.ChannelClosed { .. } => return 1 }
+        match n {
+            .Found { songs, .. } => {
+                std.sys.Stdio.eprintln("found ${songs.len()}")
+                if songs.is_empty() { return 1 }
+                std.sys.Stdio.eprintln("first: ${songs[0].title} / ${songs[0].artist}")
+                let _ = orders.send(.Play { serial: 1, song: songs[0].clone(), start_ms: 0 })
+            },
+            .State { mood: m, place_ms, length_ms, arrived_ms, .. } => {
+                std.sys.Stdio.eprintln("${mood(m)} $place_ms / $length_ms, arrived $arrived_ms")
+                if place_ms >= most { return 0 }
+            },
+            .Finished { cut, .. } => {
+                std.sys.Stdio.eprintln("finished ${cut ?? "whole"}")
+                return 0
+            },
+            .Short { until_ms, .. } => std.sys.Stdio.eprintln("only ${until_ms} ms were sent"),
+            .Parts { songs, .. } => std.sys.Stdio.eprintln("${songs.len()} songs in it"),
+            .Replaced { song, .. } => std.sys.Stdio.eprintln("goes on as ${song.title} / ${song.artist} / ${song.id}"),
+            .Server { why } => std.sys.Stdio.eprintln("server: ${why ?? "ready"}"),
+            .Failed { why, .. } | .NotFound { why, .. } => {
+                std.sys.Stdio.eprintln("failed: $why")
+                return 1
+            },
+        }
+    }
+}
+
+/// The server that the environment names.
+priv fn server() -> Option<music.subsonic.Server> needs { std.sys.Env, std.sys.Clock } {
+    let .Some(at) = std.sys.Env.var_non_empty("BLOODLINK_SERVER") else { return .None }
+    let user = std.sys.Env.var_non_empty("BLOODLINK_USER") ?? ""
+    let password = std.sys.Env.var_non_empty("BLOODLINK_PASSWORD") ?? ""
+    let made = try music.subsonic.server(at, user, password, "${std.sys.Clock.now()}")
+    if made is .Ok(s) { .Some(s.clone()) } else { .None }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, speaker.Native, speaker.Windows.Live, http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let args = std.os.args()
+        if args.len() > 1 && args[0] == "youtube" && args[1].starts_with("--") { return youtube.tool.run(args.slice(1, args.len())) }
+        let here = std.sys.Process.self_path() catch {
+            e => {
+                std.sys.Stdio.eprintln("cannot find this program: $e")
+                return 1
+            },
+        }
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let from = place(args[0])
+        let most: Option<u64> = try { .Some(args[1].parse_u64()?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if from.is_none() || most.is_none() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let folder = std.sys.temp_dir()
+        let own = server()
+        let orders = std.sync.Channel.unbounded<bloodlink.engine.Order>()
+        let news = std.sync.Channel.unbounded<bloodlink.engine.News>()
+        let code: u8 = 0
+        scope {
+            let task = fork { bloodlink.engine.run(orders, news, bloodlink.engine.Setup { tool: [here.clone(), "youtube"], folder: folder.clone() }) }
+            let _ = orders.send(.Volume { percent: 0 })
+            if own is .Some(server) { let _ = orders.send(.Server { server: .Some(server.clone()) }) }
+            let _ = orders.send(.Find { ask: 1, place: from ?? .File, words: std.text.join(args.slice(2, args.len()), " "), count: 5 })
+            code = follow(orders, news, most ?? 0)
+            let _ = orders.send(.Quit)
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move news)
+        code
+    }
+}

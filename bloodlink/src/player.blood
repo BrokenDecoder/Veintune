@@ -1,0 +1,52 @@
+/// Plays one song in the console, with keys to control it.
+namespace bloodlink.player
+
+const NAP_MS: i64 = 10
+const JUMP_MS: u64 = 10_000
+const LOUDER: u64 = 10
+
+/// How a song ended.
+pub enum Ended { Finished { played_ms: u64 }, Cut { played_ms: u64, why: str }, Quit }
+
+/// Does what a key asks for; `false` ends the song.
+priv fn on_key(mut p: bloodlink.playback.Playback, k: speaker.Key) -> bool needs { speaker.Windows } fails { speaker.Trouble } {
+    let now = bloodlink.playback.place(p)
+    let volume = bloodlink.playback.volume(p)
+    match k {
+        .Space => {
+            let paused = bloodlink.playback.is_paused(p)
+            bloodlink.playback.pause(mut p, !paused)
+        },
+        .Left => bloodlink.playback.seek(mut p, now - std.num.min(now, JUMP_MS))?,
+        .Right => bloodlink.playback.seek(mut p, now + JUMP_MS)?,
+        .Up => bloodlink.playback.set_volume(mut p, volume + LOUDER),
+        .Down => bloodlink.playback.set_volume(mut p, volume - std.num.min(volume, LOUDER)),
+        .Quit => return false,
+        .Other => {},
+    }
+    true
+}
+
+priv fn show(mut shown: str, p: bloodlink.playback.Playback, length_ms: u64) needs { speaker.Windows, std.sys.Stdio } {
+    let mark = match bloodlink.playback.mood(p) { .Playing => "playing", .Paused => "paused ", .Loading => "loading", .NoDevice => "no sound device" }
+    let line = "$mark ${bloodlink.pick.clock(bloodlink.playback.place(p))} / ${bloodlink.pick.clock(length_ms)}  volume ${bloodlink.playback.volume(p)}%"
+    if line == shown { return }
+    std.sys.Stdio.write_err_bytes("\r$line          ") ?? ()
+    shown = line
+}
+
+/// Plays until the song ends or a key ends it. `length_ms` is 0 when it is not known.
+pub fn play(what: bloodlink.supply.What, length_ms: u64, volume: u64) -> Ended
+    needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { voice.codec.Refused, speaker.Trouble } {
+    let p = bloodlink.playback.open(what, length_ms, volume, 0)?
+    defer bloodlink.playback.close(move p)
+    let shown = ""
+    loop {
+        while speaker.key() is .Some(k) { if !on_key(mut p, k)? { return .Quit } }
+        if bloodlink.playback.step(mut p)? is .Some(e) {
+            return if e.cut is .Some(why) { .Cut { played_ms: e.played_ms, why } } else { .Finished { played_ms: e.played_ms } }
+        }
+        show(mut shown, p, length_ms)
+        std.sys.Clock.sleep(std.time.millis(NAP_MS))
+    }
+}

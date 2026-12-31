@@ -1,0 +1,46 @@
+/// Line to click or drag along, for a place in a song or a volume; its thumb shows under the pointer.
+namespace serumui.components
+
+priv const SEEK_H: f32 = 20.0
+priv const SEEK_THUMB: f32 = 12.0
+
+/// `send` gets a value from 0 to `most`; with `most` 0 the line only shows. A fainter part of the line
+/// reaches up to `ready`, such as what has arrived of a song.
+pub fn seek_bar<Msg>(
+    mut v: ui.View<Msg>, key: str, label: str, value: u64, most: u64, width: f32,
+    p: serumui.Palette, send: |u64| -> Msg, ready: u64 = 0
+) {
+    let part = if most == 0 { 0.0 } else { std.num.min(value.to_f32() / most.to_f32(), 1.0) }
+    let ready_part = if most == 0 { 0.0 } else { std.num.min(ready.to_f32() / most.to_f32(), 1.0) }
+    let over = most > 0 && v.hover_within(v.scope_id().child(key))
+    let thick: f32 = if over { 6.0 } else { 4.0 }
+    let ground_sid = v.style(ui.Style { bg: .Some(p.text.with_alpha(0.14)), corners: .Capsule, clip_children: true })
+    let fill_sid = v.style(ui.Style { bg: .Some(p.link), corners: .Capsule })
+    let ready_sid = v.style(ui.Style { bg: .Some(p.text.with_alpha(0.3)) })
+    let thumb_sid = v.style(ui.Style { bg: .Some(p.text), corners: .Circle, scale: if over { 1.0 } else { 0.0 }, transition: .Curve(motion.POP.enter) })
+    let grab_sid = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: SEEK_H } }) { mut v =>
+        v.row("line", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.row("ground", ui.Box { h: .Fixed { pt: thick }, style: ground_sid }) { mut v =>
+                v.spring_size()
+                v.rect("fill", ui.Box { w: .Fixed { pt: width * part }, h: .Fill, style: fill_sid })
+                if ready_part > part { v.rect("ready", ui.Box { w: .Fixed { pt: width * (ready_part - part) }, h: .Fill, style: ready_sid }) }
+            }
+        }
+        v.row("thumb_rail", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.spacer("before", .Fixed { pt: (width - SEEK_THUMB) * part }, .Fill)
+            v.rect("thumb", ui.Box { w: .Fixed { pt: SEEK_THUMB }, h: .Fixed { pt: SEEK_THUMB }, style: thumb_sid })
+        }
+        if most > 0 {
+            v.button_box("grab", "", .Fill, .Fill, grab_sid, send(value))
+            v.describe_label(label)
+            v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+                if e.kind is .Cancel || e.rect.w <= 0.0 { return .None }
+                let along = std.num.clamp((e.x - e.rect.x) / e.rect.w, 0.0, 1.0)
+                .Some(send((along * most.to_f32()).to_u64()))
+            })
+        }
+    }
+}

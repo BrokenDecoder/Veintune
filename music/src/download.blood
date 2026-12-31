@@ -1,0 +1,212 @@
+/// Songs fetched into a file bit by bit, so that they can be heard before all of them is here, and gone on
+/// with where they broke off.
+namespace music.download
+
+/// How a download stands: `total` is 0 while nobody knows how much there will be.
+@derive(Copy, Eq)
+pub struct Progress { pub arrived: u64, pub total: u64 }
+
+const PIECE: u64 = 65_536
+/// The largest song that is fetched.
+const MAX_SONG: u64 = 1_073_741_824
+/// Attempts in a row that bring nothing new before giving up.
+const TRIES: u64 = 5
+const WAIT_MS: u64 = 500
+/// How often a song may turn out to be another one than before.
+const MOST_CHANGES: u64 = 2
+
+/// What one attempt came to.
+enum Went { Done, Broke { why: str }, Stopped, Changed }
+
+/// What is known of the file at the other end. `mark` tells one version from another.
+struct Known { total: u64, mark: str }
+
+/// The `(first, total)` of `bytes 100-199/6556160`; a total of `*` is 0.
+fn range_of(text: str) -> Option<(u64, u64)> {
+    try {
+        let rest = text.trim().strip_prefix("bytes ")?
+        let sides = rest.split_once("/")?
+        let first = sides.before.split_once("-")?.before.parse_u64()?
+        .Some((first, if sides.after == "*" { 0 } else { sides.after.parse_u64()? }))
+    } catch { std.NotFound { .. } | std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// What `If-Range` may be asked with: a strong tag, or else the date of the last change.
+fn mark_of(h: http.ClientHeaders) -> str {
+    if h.get("ETag") is .Some(tag) && !tag.starts_with("W/") { return tag.clone() }
+    if h.get("Last-Modified") is .Some(date) { date.clone() } else { "" }
+}
+
+priv fn length_of(h: http.ClientHeaders) -> u64 {
+    let .Some(text) = h.get("Content-Length") else { return 0 }
+    text.trim().parse_u64() catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+priv fn io(e: std.sys.IoError) -> music.Trouble { music.trouble("cannot keep the song: $e") }
+
+/// Opens the song from `from` on, following it to where it is kept. Signed addresses run out, so each
+/// attempt starts at the first one.
+fn open(url: str, from: u64, mark: str, whose: str) -> http.OpenedResponse needs { http.Client } fails { music.Trouble, http.ClientError } {
+    let at = url.clone()
+    for _ in 0..music.MOST_HOPS {
+        let req = music.request(at)?.with_timeout(http.ClientTimeout.streaming()).with_max_response_bytes(std.u64.MAX)
+        if from > 0 {
+            req = music.with(move req, "Range", "bytes=$from-")?
+            if !mark.is_empty() { req = music.with(move req, "If-Range", mark)? }
+        }
+        let answer = http.Client.open(req)?
+        match answer.status {
+            301 | 302 | 303 | 307 | 308 => {},
+            _ => return move answer,
+        }
+        let next = try music.onward(at, answer.headers, whose)
+        shut(move answer)
+        match next { .Ok(to) => at = to.clone(), .Err(e) => fail e.clone() }
+    }
+    fail music.trouble("$whose points on and on")
+}
+
+fn shut(move answer: http.OpenedResponse) needs { http.Client } {
+    let (_, _, body) = (move answer).into_parts()
+    // Whatever is wrong with a connection that is no longer needed does not matter.
+    http.Client.close_body(move body) catch { _ => {} }
+}
+
+/// Whether the answer is a page or a message in place of sound.
+priv fn is_words(h: http.ClientHeaders) -> bool {
+    let .Some(kind) = h.get("Content-Type") else { return false }
+    let k = std.text.ascii_lower_str(kind)
+    k.starts_with("text/") || k.contains("json") || k.contains("xml")
+}
+
+/// The file that is written, and what is known of the one at the other end.
+struct Desk { path: str, held: u64, known: Option<Known>, whose: str, is_live: bool }
+
+/// Bytes of this answer that are here already, or why it is of no use.
+priv fn overlap(mut d: Desk, status: u16, headers: http.ClientHeaders) -> std.Result<u64, Went> fails { music.Trouble } {
+    let mark = mark_of(headers)
+    match status {
+        200 | 206 if is_words(headers) => fail music.trouble("${d.whose} sent a message in place of sound"),
+        200 => {
+            let total = length_of(headers)
+            if d.is_live { return .Ok(0) }
+            if d.known is .Some(k) && d.held > 0 && (k.mark != mark || k.total != total || mark.is_empty()) { return .Err(.Changed) }
+            d.known = .Some(Known { total, mark })
+            .Ok(d.held)
+        },
+        206 => {
+            let there = range_of(headers.get("Content-Range") ?? "")
+            let .Some((first, total)) = there else { return .Err(.Broke { why: "${d.whose} answered with an unknown part" }) }
+            let is_same = d.known is .Some(k) && first == d.held && (k.total == total || k.total == 0 || total == 0)
+            if is_same { .Ok(0) } else { .Err(.Changed) }
+        },
+        // Nothing is left after what is here.
+        416 => if d.known is .Some(k) && k.total == d.held { .Err(.Done) } else { .Err(.Changed) },
+        429 => fail music.trouble("${d.whose} is asked too often now; try again later"),
+        other => if other >= 500 { .Err(.Broke { why: "${d.whose} answered $other" }) } else { fail music.trouble("${d.whose} answered $other") },
+    }
+}
+
+priv fn total(d: Desk) -> u64 { if d.known is .Some(k) { k.total } else { 0 } }
+
+/// Writes down what comes, less the first `skip` bytes.
+priv fn pour(mut d: Desk, fd: std.os.Fd, mut answer: http.OpenedResponse, skip: u64, tell: |Progress| -> bool) -> Went
+    needs { http.Client, std.sys.Fs } fails { music.Trouble } {
+    if total(d) > MAX_SONG { fail music.trouble("the song is too large") }
+    let left = skip
+    loop {
+        let piece = http.Client.read_body(mut answer.body, PIECE) catch { e => return .Broke { why: music.said(e, d.whose) } }
+        let drop = std.num.min(left, piece.data.len())
+        left -= drop
+        if drop < piece.data.len() {
+            let fresh = piece.data.slice(drop, piece.data.len())
+            let _ = std.sys.Fs.write_at(fd, d.held, fresh) catch { e => fail io(e) }
+            d.held += fresh.len()
+        }
+        if !tell(Progress { arrived: d.held, total: total(d) }) { return .Stopped }
+        if d.held >= MAX_SONG { fail music.trouble("${d.whose} sends more than fits") }
+        if piece.done { break }
+    }
+    if d.is_live || d.held < total(d) { .Broke { why: "${d.whose} stopped sending" } } else { .Done }
+}
+
+priv fn attempt(mut d: Desk, fd: std.os.Fd, url: str, tell: |Progress| -> bool) -> Went needs { http.Client, std.sys.Fs } fails { music.Trouble } {
+    let mark = if d.known is .Some(k) { k.mark.clone() } else { "" }
+    let answer = open(url, if d.is_live { 0 } else { d.held }, mark, d.whose) catch {
+        music.Trouble { why } => fail music.trouble(why),
+        e => return .Broke { why: music.said(e, d.whose) },
+    }
+    let skip = try overlap(mut d, answer.status, answer.headers)
+    let went: std.Result<Went, music.Trouble> = match skip {
+        .Ok(.Ok(n)) => try pour(mut d, fd, mut answer, n, tell),
+        .Ok(.Err(w)) => .Ok(w.clone()),
+        .Err(e) => .Err(e.clone()),
+    }
+    shut(move answer)
+    match went { .Ok(w) => w.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn work(mut d: Desk, fd: std.os.Fd, url: str, tell: |Progress| -> bool) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } fails { music.Trouble } {
+    let (tries, changes) = (0u64, 0u64)
+    loop {
+        let before = d.held
+        match attempt(mut d, fd, url, tell)? {
+            .Done => return true,
+            .Stopped => return false,
+            .Changed => {
+                changes += 1
+                if changes > MOST_CHANGES { fail music.trouble("the song changes while it is fetched") }
+                std.sys.Fs.truncate(fd, 0) catch { e => fail io(e) }
+                d.held = 0
+                d.known = .None
+            },
+            .Broke { why } => {
+                tries = if d.held > before { 1 } else { tries + 1 }
+                if tries > TRIES { fail music.trouble(why) }
+                std.sys.Clock.sleep(std.time.millis((WAIT_MS << (tries - 1)).to_i64()))
+                // Someone who no longer wants the song should not have to wait for the next bytes.
+                if !tell(Progress { arrived: d.held, total: total(d) }) { return false }
+            },
+        }
+    }
+}
+
+priv fn begin(mut d: Desk, url: str, tell: |Progress| -> bool) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } fails { music.Trouble } {
+    let fd = std.sys.Fs.open(d.path, .ReadWriteCreateTrunc) catch { e => fail io(e) }
+    let done = try work(mut d, fd, url, tell)
+    std.sys.Fs.close(move fd) catch { e => fail io(e) }
+    match done { .Ok(is_whole) => is_whole, .Err(e) => fail e.clone() }
+}
+
+/// Fetches a song into a new file at `path` and answers whether it is whole. `tell` hears how it stands after each
+/// piece and ends the work with `false`. The caller removes the file, also after a failure.
+pub fn run(s: music.Song, path: str, tell: |Progress| -> bool) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } fails { music.Trouble } {
+    let d = Desk { path: path.clone(), held: 0, known: .None, whose: "the server of ${s.title}", is_live: false }
+    let is_whole = begin(mut d, s.url, tell)?
+    if is_whole && (d.held == 0 || (total(d) == 0 && s.bytes > 0 && d.held != s.bytes)) { fail music.trouble("only a part of ${s.title} arrived") }
+    is_whole
+}
+
+/// Bytes of a song's file that come before its first sound, such as a cover, as far as `start` tells.
+pub fn head(start: Vec<u8>) -> u64 {
+    if start.len() < 10 { return 0 }
+    if start[0] == 73 && start[1] == 68 && start[2] == 51 {
+        let n: u64 = 0
+        for i in 6..10u64 { n = (n << 7) | (start[i] & 127).to_u64() }
+        return n + 10
+    }
+    if !(start[0] == 102 && start[1] == 76 && start[2] == 97 && start[3] == 67) { return 0 }
+    let at: u64 = 4
+    while at + 4 <= start.len() {
+        let next = at + 4 + ((start[at + 1].to_u64() << 16) | (start[at + 2].to_u64() << 8) | start[at + 3].to_u64())
+        if start[at] >= 128 { return next }
+        at = next
+    }
+    at
+}
+
+/// Writes down a station's sound until `tell` answers `false`, and connects again when the line breaks.
+pub fn listen(title: str, url: str, path: str, tell: |Progress| -> bool) needs { http.Client, std.sys.Fs, std.sys.Clock } fails { music.Trouble } {
+    let d = Desk { path: path.clone(), held: 0, known: .None, whose: title.clone(), is_live: true }
+    let _ = begin(mut d, url, tell)?
+}

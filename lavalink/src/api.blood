@@ -1,0 +1,314 @@
+/// The REST API, from a parsed request to a reply.
+namespace lavalink.api
+
+/// A request, without its framing.
+pub struct Request {
+    method: str,
+    path: str,
+    /// The raw query, without `?`.
+    query: str,
+    /// The `Authorization` header.
+    password: Option<str>,
+    body: Vec<u8>,
+}
+
+/// A reply; the shell adds the headers every reply has.
+pub struct Reply { status: u16, kind: str, body: str }
+
+/// What becomes of a request: a reply, or a wait until `identifier` is looked up.
+pub enum Answer { Done { reply: Reply }, Waits { identifier: str } }
+
+/// The request needs a track that has not been looked up yet.
+priv struct NotLoaded { identifier: str }
+
+/// A request that cannot be served.
+pub struct Refused { status: u16, message: str }
+
+/// Upstream version this server speaks the protocol of. Clients check the leading 4.
+pub const VERSION: str = "4.3.0-blood"
+
+const JSON: str = "application/json"
+
+priv fn ok(v: std.json.Value) -> Reply { Reply { status: 200, kind: JSON, body: v.encode() } }
+priv fn bare(status: u16) -> Reply { Reply { status: status, kind: "", body: "" } }
+priv fn refuse(status: u16, message: str) -> Refused { Refused { status: status, message: message.clone() } }
+
+/// The words that go with a status this server sends.
+pub fn reason(status: u16) -> str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        414 => "URI Too Long",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        _ => "Internal Server Error",
+    }
+}
+
+/// An error in the shape clients parse.
+pub fn error_reply(status: u16, message: str, path: str, wall: i64) -> Reply {
+    let out = std.json.object()
+    out.push("timestamp", std.json.Value.from_i64(wall))
+    out.push("status", std.json.Value.from_u64(status.to_u64()))
+    out.push("error", lavalink.fields.str_value(reason(status)))
+    out.push("message", lavalink.fields.str_value(message))
+    out.push("path", lavalink.fields.str_value(path))
+    Reply { status: status, kind: JSON, body: out.finish().encode() }
+}
+
+/// Compares passwords without telling, by timing, how much of `given` was right.
+pub fn same_password(given: str, want: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(want))
+}
+
+/// Answers `r`, changing `n` as asked. When the answer is to wait, ask again with what was `found`;
+/// nothing has changed until then.
+pub fn answer(mut n: lavalink.node.Node, r: Request, found: Option<lavalink.sources.Found>, now: lavalink.player.Now) -> Answer {
+    let .Some(given) = r.password else { return .Done { reply: bare(401) } }
+    if !same_password(given, n.config.password) { return .Done { reply: bare(403) } }
+    try { .Done { reply: route(mut n, r, found, now)? } } catch {
+        Refused { status, message } => .Done { reply: error_reply(status, message, r.path, now.wall) },
+        lavalink.fields.Invalid { message } => .Done { reply: error_reply(400, message, r.path, now.wall) },
+        NotLoaded { identifier } => .Waits { identifier: identifier.clone() },
+    }
+}
+
+priv fn only(r: Request, method: str) fails { Refused } {
+    if r.method != method { fail refuse(405, "Request method '${r.method}' is not supported") }
+}
+
+priv fn route(mut n: lavalink.node.Node, r: Request, found: Option<lavalink.sources.Found>, now: lavalink.player.Now) -> Reply fails { Refused, lavalink.fields.Invalid, NotLoaded } {
+    if r.path.starts_with("/v4/sessions/") { return sessions(mut n, r, found, now)? }
+    match r.path {
+        "/" | "/v3/websocket" => {
+            only(r, "GET")?
+            bare(200)
+        },
+        "/version" => {
+            only(r, "GET")?
+            Reply { status: 200, kind: "text/plain;charset=UTF-8", body: VERSION }
+        },
+        "/v4/info" => {
+            only(r, "GET")?
+            ok(info(n.config.sources, n.config.disabled_filters))
+        },
+        "/v4/stats" => {
+            only(r, "GET")?
+            ok(lavalink.messages.stats_reply(lavalink.node.stats(n, now)))
+        },
+        "/v4/loadtracks" => {
+            only(r, "GET")?
+            let .Some(identifier) = parameter(r.query, "identifier") else { fail missing("identifier") }
+            let .Some(f) = found else { fail NotLoaded { identifier } }
+            ok(lavalink.sources.to_json(f))
+        },
+        "/v4/decodetrack" => {
+            only(r, "GET")?
+            ok(decode_one(r)?)
+        },
+        "/v4/decodetracks" => {
+            only(r, "POST")?
+            ok(decode_many(body(r)?)?)
+        },
+        "/v4/routeplanner/status" => {
+            only(r, "GET")?
+            bare(204)
+        },
+        "/v4/routeplanner/free/address" | "/v4/routeplanner/free/all" => {
+            only(r, "POST")?
+            fail refuse(500, "Can't access disabled route planner")
+        },
+        "/v4/websocket" => fail refuse(400, "Can \"Upgrade\" only to \"WebSocket\"."),
+        _ => fail unknown(r.path),
+    }
+}
+
+priv fn unknown(path: str) -> Refused {
+    refuse(404, "No static resource ${std.text.strip_prefix(path, "/") ?? path}.")
+}
+
+priv fn missing(name: str) -> Refused {
+    refuse(400, "Required parameter '$name' is not present.")
+}
+
+/// The first value of `name` in a query.
+priv fn parameter(query: str, name: str) -> Option<str> {
+    for part in query.split("&") {
+        let eq = part.find("=") catch { NotFound {} => part.len() }
+        if part[0..eq] != name { continue }
+        let out = ""
+        let from = std.num.min(eq + 1, part.len())
+        std.enc.push_percent_decode_form_lossy(mut out, part[from..part.len()])
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn body(r: Request) -> std.json.Value fails { Refused } {
+    std.json.Value.parse_bytes(r.body) catch {
+        std.json.Bad { .. } => fail refuse(400, "Failed to read request"),
+    }
+}
+
+priv fn info(sources: lavalink.sources.Settings, disabled: Vec<str>) -> std.json.Value {
+    let version = std.json.object()
+    version.push("semver", lavalink.fields.str_value(VERSION))
+    version.push("major", std.json.Value.from_u64(4))
+    version.push("minor", std.json.Value.from_u64(3))
+    version.push("patch", std.json.Value.from_u64(0))
+    version.push("preRelease", lavalink.fields.str_value("blood"))
+    let git = std.json.object()
+    git.push("branch", lavalink.fields.str_value("unknown"))
+    git.push("commit", lavalink.fields.str_value("unknown"))
+    git.push("commitTime", std.json.Value.from_u64(0))
+    let out = std.json.object()
+    out.push("version", version.finish())
+    out.push("buildTime", std.json.Value.from_u64(0))
+    out.push("git", git.finish())
+    out.push("jvm", lavalink.fields.str_value("none (Blood)"))
+    out.push("lavaplayer", lavalink.fields.str_value("none"))
+    out.push("sourceManagers", lavalink.fields.list([lavalink.fields.str_value(x) for x in lavalink.sources.names(sources)]))
+    let on = [f.clone() for f in lavalink.filters.heard() if !disabled.contains(f)]
+    out.push("filters", lavalink.fields.list([lavalink.fields.str_value(f) for f in on]))
+    out.push("plugins", lavalink.fields.list([]))
+    out.finish()
+}
+
+priv fn decode(encoded: str) -> lavalink.track.Track fails { Refused } {
+    lavalink.track.decode(encoded) catch {
+        lavalink.track.Undecodable { why } => fail refuse(500, "Failed to decode track: $why"),
+    }
+}
+
+priv fn decode_one(r: Request) -> std.json.Value fails { Refused } {
+    let given: Option<str> = if parameter(r.query, "encodedTrack") is .Some(x) { .Some(x) } else { parameter(r.query, "track") }
+    let .Some(encoded) = given else { fail refuse(400, "No track to decode provided") }
+    lavalink.track.to_json_as(decode(encoded)?, encoded)
+}
+
+priv fn decode_many(v: std.json.Value) -> std.json.Value fails { Refused } {
+    if !v.is_array() { fail refuse(400, "Failed to read request") }
+    if v.len() == 0 { fail refuse(400, "No tracks to decode provided") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { break }
+        let .Some(encoded) = item.as_str() else { fail refuse(400, "Failed to read request") }
+        out.push(lavalink.track.to_json_as(decode(encoded)?, encoded))
+    }
+    lavalink.fields.list(move out)
+}
+
+/// `/v4/sessions/{id}`, `/v4/sessions/{id}/players` and `/v4/sessions/{id}/players/{guild}`.
+priv fn sessions(mut n: lavalink.node.Node, r: Request, found: Option<lavalink.sources.Found>, now: lavalink.player.Now) -> Reply fails { Refused, lavalink.fields.Invalid, NotLoaded } {
+    let parts = r.path.split("/")
+    if parts.len() == 4 {
+        only(r, "PATCH")?
+        let u = lavalink.update.session(body(r)?)?
+        return ok(lavalink.node.update(mut n, session(n, parts[3])?, u)?)
+    }
+    if parts.len() > 6 || parts[4] != "players" { fail unknown(r.path) }
+    if parts.len() == 5 {
+        only(r, "GET")?
+        let i = session(n, parts[3])?
+        return ok(lavalink.fields.list([lavalink.player.to_json(p, now) for p in n.sessions[i].players]))
+    }
+    let guild = std.num.parse_i64(parts[5]) catch {
+        _ => fail refuse(400, "Failed to convert 'guildId' with value: '${parts[5]}'"),
+    }
+    match r.method {
+        "GET" => {
+            let i = session(n, parts[3])?
+            let .Some(k) = place(n.sessions[i], guild) else { fail refuse(404, "Player not found") }
+            ok(lavalink.player.to_json(n.sessions[i].players[k], now))
+        },
+        "PATCH" => {
+            let no_replace = truth(parameter(r.query, "noReplace"))?
+            let v = body(r)?
+            let i = session(n, parts[3])?
+            let u = lavalink.update.player(v, n.config.disabled_filters)?
+            if u.play is .Identifier(identifier) && found.is_none() { fail NotLoaded { identifier: identifier.clone() } }
+            if place(n.sessions[i], guild).is_none() { lavalink.node.add_player(mut n, i, guild) }
+            ok(change(mut n.sessions[i], guild, u, found, no_replace, now)?)
+        },
+        "DELETE" => {
+            let i = session(n, parts[3])?
+            remove(mut n.sessions[i], guild)
+            bare(204)
+        },
+        _ => fail refuse(405, "Request method '${r.method}' is not supported"),
+    }
+}
+
+priv fn session(n: lavalink.node.Node, id: str) -> u64 fails { Refused } {
+    let .Some(i) = lavalink.node.find(n, id) else { fail refuse(404, "Session not found") }
+    i
+}
+
+priv fn place(s: lavalink.node.Session, guild: i64) -> Option<u64> {
+    for k in 0..s.players.len() {
+        if s.players[k].guild == guild { return .Some(k) }
+    }
+    .None
+}
+
+/// A query flag, spelled the ways Spring accepts.
+priv fn truth(given: Option<str>) -> bool fails { Refused } {
+    let .Some(text) = given else { return false }
+    match std.text.ascii_lower_str(text.trim()) {
+        "true" | "on" | "yes" | "1" => true,
+        "false" | "off" | "no" | "0" | "" => false,
+        _ => fail refuse(400, "Failed to convert 'noReplace' with value: '$text'"),
+    }
+}
+
+priv fn remove(mut s: lavalink.node.Session, guild: i64) {
+    let .Some(k) = place(s, guild) else { return }
+    lavalink.player.end(mut s.players[k], .Stopped, mut s.outbox)
+    let _ = s.players.remove(k) catch { NotFound {} => return }
+}
+
+/// Applies a player update. As upstream, what was applied before a failure stays.
+priv fn change(
+    mut s: lavalink.node.Session, guild: i64, u: lavalink.update.Player, found: Option<lavalink.sources.Found>, no_replace: bool,
+    now: lavalink.player.Now,
+) -> std.json.Value fails { Refused, lavalink.fields.Invalid } {
+    let .Some(k) = place(s, guild) else { fail refuse(500, "Player not created") }
+    if u.voice is .Some(v) { lavalink.player.connect(mut s.players[k], v, s.user)? }
+    if u.play is .Keep {
+        lavalink.player.adjust(mut s.players[k], u, now, mut s.outbox)
+        lavalink.player.configure(mut s.players[k], u, now, mut s.outbox)
+    } else {
+        lavalink.player.configure(mut s.players[k], u, now, mut s.outbox)
+        if !(no_replace && s.players[k].track.is_some()) { start(mut s, k, u, found, now)? }
+    }
+    lavalink.player.to_json(s.players[k], now)
+}
+
+/// The one track an identifier led to.
+priv fn only_track(found: Option<lavalink.sources.Found>) -> lavalink.track.Track fails { Refused } {
+    match found {
+        .Some(.One { track }) => track.clone(),
+        .Some(.Failed { why }) => fail refuse(400, why),
+        .Some(.Nothing) | .None => fail refuse(400, "No matches found for identifier"),
+        .Some(_) => fail refuse(400, "Cannot play a playlist or search result"),
+    }
+}
+
+priv fn start(mut s: lavalink.node.Session, k: u64, u: lavalink.update.Player, found: Option<lavalink.sources.Found>, now: lavalink.player.Now) fails { Refused } {
+    s.players[k].paused = u.paused ?? false
+    let t = match u.play {
+        .Encoded(text) => decode(text)?,
+        .Identifier(_) => only_track(found)?,
+        _ => {
+            lavalink.player.end(mut s.players[k], .Stopped, mut s.outbox)
+            return
+        },
+    }
+    if u.position is .Some(p) { t.position = p }
+    if u.user_data is .Some(data) { t.user_data = data.clone() }
+    lavalink.player.play(mut s.players[k], t, u.end_time, now, mut s.outbox)
+}

@@ -1,0 +1,155 @@
+/// Songs and search results.
+namespace spotdl
+
+/// JSON that does not describe a song.
+pub struct BadSong { reason: str }
+
+/// Everything known about one song. Fields that a partial source leaves out are `.None`.
+@derive(Eq, std.Json)
+pub struct Song {
+    pub name: str = ""
+    pub artists: Vec<str> = []
+    pub artist: str = ""
+    pub genres: Option<Vec<str>> = .None
+    pub disc_number: Option<i64> = .None
+    pub disc_count: Option<i64> = .None
+    pub album_name: Option<str> = .None
+    pub album_artist: Option<str> = .None
+    pub duration: f64 = 0.0
+    pub year: Option<i64> = .None
+    pub date: Option<str> = .None
+    pub track_number: Option<i64> = .None
+    pub tracks_count: Option<i64> = .None
+    pub song_id: str = ""
+    pub explicit: Option<bool> = .None
+    pub publisher: Option<str> = .None
+    pub url: str = ""
+    pub isrc: Option<str> = .None
+    pub cover_url: Option<str> = .None
+    pub copyright_text: Option<str> = .None
+    pub download_url: Option<str> = .None
+    pub lyrics: Option<str> = .None
+    pub popularity: Option<i64> = .None
+    pub album_id: Option<str> = .None
+    pub list_name: Option<str> = .None
+    pub list_url: Option<str> = .None
+    pub list_position: Option<i64> = .None
+    pub list_length: Option<i64> = .None
+    pub artist_id: Option<str> = .None
+    pub album_type: Option<str> = .None
+}
+
+/// One candidate recording found by an audio provider.
+@derive(Eq)
+pub struct Result {
+    pub source: str
+    pub url: str
+    pub verified: bool = false
+    pub name: str
+    pub duration: f64
+    pub author: str = ""
+    pub result_id: str
+    pub isrc_search: bool = false
+    pub artists: Vec<str> = []
+    pub views: u64 = 0
+    pub explicit: Option<bool> = .None
+    pub album: Option<str> = .None
+}
+
+/// Text field `key` of `v`; absent, null and non-text values are `.None`.
+pub fn text_field(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    field.as_str()
+}
+
+/// Whole-number field `key` of `v`. Accepts `2021`, `2021.0` and `"2021"`.
+pub fn int_field(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    if field.as_i64() is .Some(n) { return .Some(n) }
+    if field.as_f64() is .Some(x) {
+        if std.f64.abs(x) < 9007199254740992.0 { return .Some(std.f64.trunc(x).to_i64()) }
+        return .None
+    }
+    let .Some(text) = field.as_str() else { return .None }
+    try std.num.parse_i64(text)
+}
+
+/// Boolean field `key` of `v`.
+pub fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    field.as_bool()
+}
+
+/// Array of text at `key` of `v`; items that are not text are skipped.
+pub fn list_field(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    if !field.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..field.len() {
+        if field.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(text) { out.push(text) }
+        }
+    }
+    .Some(out)
+}
+
+/// Reads one entry of a `.spotdl` save file.
+pub fn Song.from_value(v: std.json.Value) -> Song fails { BadSong } {
+    if !v.is_object() { fail BadSong { reason: "expected an object" } }
+    let artists = list_field(v, "artists") ?? []
+    let artist = text_field(v, "artist") ?? (artists.get_cloned(0) ?? "")
+    let name = text_field(v, "name") ?? ""
+    let url = text_field(v, "url") ?? ""
+    if url.is_empty() && (name.is_empty() || artist.is_empty()) {
+        fail BadSong { reason: "needs a name and an artist, or a url" }
+    }
+    let duration = match v.get_view("duration") { .Some(d) => d.as_f64() ?? 0.0, .None => 0.0 }
+    Song {
+        name, artists, artist, url, duration,
+        genres: list_field(v, "genres"),
+        disc_number: int_field(v, "disc_number"),
+        disc_count: int_field(v, "disc_count"),
+        album_name: text_field(v, "album_name"),
+        album_artist: text_field(v, "album_artist"),
+        year: int_field(v, "year"),
+        date: text_field(v, "date"),
+        track_number: int_field(v, "track_number"),
+        tracks_count: int_field(v, "tracks_count"),
+        song_id: text_field(v, "song_id") ?? "",
+        explicit: bool_field(v, "explicit"),
+        publisher: text_field(v, "publisher"),
+        isrc: text_field(v, "isrc"),
+        cover_url: text_field(v, "cover_url"),
+        copyright_text: text_field(v, "copyright_text"),
+        download_url: text_field(v, "download_url"),
+        lyrics: text_field(v, "lyrics"),
+        popularity: int_field(v, "popularity"),
+        album_id: text_field(v, "album_id"),
+        list_name: text_field(v, "list_name"),
+        list_url: text_field(v, "list_url"),
+        list_position: int_field(v, "list_position"),
+        list_length: int_field(v, "list_length"),
+        artist_id: text_field(v, "artist_id"),
+        album_type: text_field(v, "album_type"),
+    }
+}
+
+/// Reads every song of a `.spotdl` save file.
+pub fn parse_save_file(text: str) -> Vec<Song> fails { BadSong } {
+    let root = std.json.Value.parse(text) catch { e => fail BadSong { reason: e.format() } }
+    if !root.is_array() { fail BadSong { reason: "a save file is a list of songs" } }
+    let songs: Vec<Song> = []
+    for i in 0..root.len() {
+        if root.at_view(i) is .Some(item) { songs.push(Song.from_value(item)?) }
+    }
+    songs
+}
+
+/// `Artist - Name`, as shown in messages.
+pub fn Song.display_name(s: Song) -> str { "${s.artist} - ${s.name}" }
+
+/// Whether the song still needs a full lookup before it can be tagged.
+pub fn Song.is_partial(s: Song) -> bool {
+    s.name.is_empty() || s.genres.is_none() || s.disc_count.is_none() || s.tracks_count.is_none() ||
+        s.track_number.is_none() || s.album_id.is_none() || s.album_artist.is_none()
+}

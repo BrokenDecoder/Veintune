@@ -1,0 +1,57 @@
+namespace opus.encoder_tests
+
+const SIZE: u64 = 960
+/// How much later the sound comes out: the overlap of two blocks.
+const DELAY: u64 = 120
+
+/// Two tones, a different pair in each channel, with a click every so often.
+priv fn song(from: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in from..from + SIZE {
+        let t = i.to_f64().to_f32() / 48000.0
+        let click: f32 = if i % 7000 < 40 { 0.4 } else { 0.0 }
+        out.push(0.3 * std.f32.sin(2764.6 * t) + click)
+        out.push(0.3 * std.f32.sin(3480.9 * t) - click)
+    }
+    out
+}
+
+/// The power of the sound over that of the error, for frames 5 to 40.
+priv fn quality(rate: i64) -> f32 fails { opus.packet.Broken } {
+    let e = opus.encoder.create(rate)
+    let d = opus.decoder.create()
+    let (given, got): (Vec<f32>, Vec<f32>) = ([], [])
+    for f in 0..40 {
+        let pcm = song(f * SIZE)
+        got.append_cloned(opus.decoder.decode(mut d, opus.encoder.encode(mut e, pcm))?)
+        given.append_cloned(pcm)
+    }
+    let (power, error): (f32, f32) = (0.0, 0.0)
+    for i in 10 * SIZE..78 * SIZE {
+        let miss = given[i] - got[i + 2 * DELAY]
+        power += given[i] * given[i]
+        error += miss * miss
+    }
+    power / error
+}
+
+test "sound_comes_back_nearly_as_it_was" {
+    // 100 is 20 dB.
+    assert quality(64000)? > 60.0 && quality(128000)? > 100.0
+}
+
+test "silence_takes_three_bytes_and_ends" {
+    let e = opus.encoder.create(128000)
+    let d = opus.decoder.create()
+    for f in 0..3 { opus.decoder.decode(mut d, opus.encoder.encode(mut e, song(f * SIZE)))? }
+    let nothing: Vec<f32> = Vec.filled(2 * SIZE, 0.0)
+    opus.decoder.decode(mut d, opus.encoder.encode(mut e, nothing))?
+    let p = opus.encoder.encode(mut e, nothing)
+    assert p == [0xFC, 0xFF, 0xFE]
+    opus.decoder.decode(mut d, p)?
+    for x in opus.decoder.decode(mut d, p)? { assert std.f32.abs(x) < 0.0001 }
+    // Sound after silence is heard again.
+    let loud: f32 = 0.0
+    for f in 0..3 { for x in opus.decoder.decode(mut d, opus.encoder.encode(mut e, song(f * SIZE)))? { loud = std.f32.max(loud, x) } }
+    assert loud > 0.25
+}

@@ -1,0 +1,277 @@
+/// The MLS messages a DAVE call uses (RFC 9420 section 6): key packages, proposals from the voice
+/// gateway, and commits. Everything is a public message.
+namespace voice.mls_message
+
+const VERSION: u64 = 1
+const CIPHER_SUITE: u64 = 2
+const PUBLIC_MESSAGE: u64 = 1
+
+const MEMBER: u64 = 1
+const EXTERNAL: u64 = 2
+
+const PROPOSAL: u64 = 2
+const COMMIT: u64 = 3
+
+const ADD: u64 = 1
+const REMOVE: u64 = 3
+
+/// Everything needed to add someone to a group.
+pub struct KeyPackage { raw: Vec<u8>, init_key: Vec<u8>, leaf: voice.mls_tree.Leaf }
+
+pub enum Change { Add { package: KeyPackage }, Remove { index: u64 } }
+
+/// A proposal and the hash that commits name it by.
+pub struct Proposal { reference: Vec<u8>, change: Change }
+
+/// One ciphertext of an update path.
+pub struct Ciphertext { enc: Vec<u8>, body: Vec<u8> }
+
+/// A new key for one step of a path, and its secret sealed for everyone on the other side.
+pub struct PathNode { key: Vec<u8>, secrets: Vec<Ciphertext> }
+
+pub struct UpdatePath { leaf: voice.mls_tree.Leaf, nodes: Vec<PathNode> }
+
+/// A commit as received. `content` is its framed content, which later hashes cover.
+pub struct Commit {
+    sender: u64,
+    content: Vec<u8>,
+    signature: Vec<u8>,
+    tag: Vec<u8>,
+    membership_tag: Vec<u8>,
+    references: Vec<Vec<u8>>,
+    path: Option<UpdatePath>,
+}
+
+/// The voice gateway's name and key, as every group must carry them.
+pub struct ExternalSender { raw: Vec<u8>, signature_key: Vec<u8> }
+
+pub fn read_external_sender(bytes: [u8]) -> ExternalSender fails { voice.codec.Refused } {
+    let r = voice.codec.reading(bytes)
+    let signature_key = voice.codec.vec(mut r)?
+    if voice.codec.number(mut r, 2)? != 1 { fail voice.codec.refused("the gateway's credential is not basic") }
+    let _ = voice.codec.vec(mut r)?
+    voice.codec.finish(r)?
+    ExternalSender { raw: bytes.to_vec(), signature_key }
+}
+
+// Key packages.
+
+pub fn read_key_package(mut r: voice.codec.In) -> KeyPackage fails { voice.codec.Refused } {
+    let start = r.at
+    if voice.codec.number(mut r, 2)? != VERSION || voice.codec.number(mut r, 2)? != CIPHER_SUITE {
+        fail voice.codec.refused("a key package is for another MLS version or cipher suite")
+    }
+    let init_key = voice.codec.vec(mut r)?
+    let leaf = voice.mls_tree.read_leaf(mut r)?
+    let _ = voice.codec.vec(mut r)?
+    let signed = voice.codec.since(r, start)
+    let signature = voice.codec.vec(mut r)?
+    if leaf.source != voice.mls_tree.FROM_KEY_PACKAGE { fail voice.codec.refused("a key package holds another kind of leaf") }
+    if init_key == leaf.encryption_key { fail voice.codec.refused("a key package uses one key twice") }
+    voice.mls_tree.check_leaf(leaf, [], 0)?
+    voice.mls_crypto.check(leaf.signature_key, "KeyPackageTBS", signed, signature)?
+    KeyPackage { raw: voice.codec.since(r, start), init_key, leaf }
+}
+
+pub fn make_key_package(signer: voice.p256.KeyPair, init_key: [u8], leaf: voice.mls_tree.Leaf) -> KeyPackage {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(VERSION.to_u16())
+    out.push_u16_be(CIPHER_SUITE.to_u16())
+    voice.codec.push_vec(mut out, init_key)
+    out.push_bytes(leaf.raw)
+    voice.codec.push_vec(mut out, [])
+    let signature = voice.mls_crypto.sign(signer, "KeyPackageTBS", out)
+    voice.codec.push_vec(mut out, signature)
+    KeyPackage { raw: voice.codec.done(move out), init_key: init_key.to_vec(), leaf: leaf.clone() }
+}
+
+pub fn key_package_reference(p: KeyPackage) -> Vec<u8> {
+    voice.mls_crypto.reference("MLS 1.0 KeyPackage Reference", p.raw)
+}
+
+// Framing.
+
+/// The two numbers in front of every public message.
+priv fn push_frame(mut out: std.bytes.Bytes) {
+    out.push_u16_be(VERSION.to_u16())
+    out.push_u16_be(PUBLIC_MESSAGE.to_u16())
+}
+
+/// What a public message's signature covers. Members add the group context, others do not.
+pub fn signed_content(content: [u8], context: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out)
+    out.push_bytes(content)
+    out.push_bytes(context)
+    voice.codec.done(move out)
+}
+
+/// What the membership tag covers.
+pub fn tagged_content(content: [u8], context: [u8], signature: [u8], tag: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(signed_content(content, context))
+    voice.codec.push_vec(mut out, signature)
+    voice.codec.push_vec(mut out, tag)
+    voice.codec.done(move out)
+}
+
+struct Framed { start: u64, group_id: Vec<u8>, epoch: u64, sender_kind: u64, sender: u64, kind: u64 }
+
+/// Reads a public message up to its body.
+priv fn read_frame(mut r: voice.codec.In) -> Framed fails { voice.codec.Refused } {
+    if voice.codec.number(mut r, 2)? != VERSION || voice.codec.number(mut r, 2)? != PUBLIC_MESSAGE {
+        fail voice.codec.refused("not an MLS 1.0 public message")
+    }
+    let start = r.at
+    let group_id = voice.codec.vec(mut r)?
+    let epoch = voice.codec.number(mut r, 8)?
+    let sender_kind = voice.codec.number(mut r, 1)?
+    if sender_kind != MEMBER && sender_kind != EXTERNAL { fail voice.codec.refused("a message has an unexpected sender") }
+    let sender = voice.codec.number(mut r, 4)?
+    let _ = voice.codec.vec(mut r)?
+    let kind = voice.codec.number(mut r, 1)?
+    Framed { start, group_id, epoch, sender_kind, sender, kind }
+}
+
+priv fn check_place(f: Framed, group_id: [u8], epoch: u64) fails { voice.codec.Refused } {
+    if !std.bytes.eq(f.group_id, group_id) { fail voice.codec.refused("a message is for another group") }
+    if f.epoch != epoch { fail voice.codec.refused("a message is for another epoch") }
+}
+
+/// Reads the next proposal and checks that the voice gateway made it for this group and epoch.
+pub fn read_proposal(mut r: voice.codec.In, gateway: ExternalSender, group_id: [u8], epoch: u64) -> Proposal
+    fails { voice.codec.Refused } {
+    let f = read_frame(mut r)?
+    check_place(f, group_id, epoch)?
+    if f.sender_kind != EXTERNAL || f.sender != 0 { fail voice.codec.refused("a proposal is not from the voice gateway") }
+    if f.kind != PROPOSAL { fail voice.codec.refused("not a proposal") }
+    let change: Change = match voice.codec.number(mut r, 2)? {
+        1 => .Add { package: read_key_package(mut r)? },
+        3 => .Remove { index: voice.codec.number(mut r, 4)? },
+        _ => fail voice.codec.refused("a proposal is neither an add nor a remove"),
+    }
+    let content = voice.codec.since(r, f.start)
+    let signature = voice.codec.vec(mut r)?
+    voice.mls_crypto.check(gateway.signature_key, "FramedContentTBS", signed_content(content, []), signature)?
+    // The reference covers the wire format, the content and the signature.
+    let named = std.bytes.Bytes.new()
+    named.push_u16_be(PUBLIC_MESSAGE.to_u16())
+    named.push_bytes(content)
+    voice.codec.push_vec(mut named, signature)
+    Proposal { reference: voice.mls_crypto.reference("MLS 1.0 Proposal Reference", named), change }
+}
+
+/// Writes a proposal as the voice gateway does. Used by tests, which play the gateway.
+pub fn make_proposal(signer: voice.p256.KeyPair, group_id: [u8], epoch: u64, change: Change) -> Vec<u8> {
+    let content = std.bytes.Bytes.new()
+    push_head(mut content, group_id, epoch, EXTERNAL, 0, PROPOSAL)
+    match change {
+        .Add { package } => {
+            content.push_u16_be(ADD.to_u16())
+            content.push_bytes(package.raw)
+        },
+        .Remove { index } => {
+            content.push_u16_be(REMOVE.to_u16())
+            content.push_u32_be(index.to_u32())
+        },
+    }
+    let signature = voice.mls_crypto.sign(signer, "FramedContentTBS", signed_content(content, []))
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out)
+    out.push_bytes(content)
+    voice.codec.push_vec(mut out, signature)
+    voice.codec.done(move out)
+}
+
+priv fn push_head(mut out: std.bytes.Bytes, group_id: [u8], epoch: u64, sender_kind: u64, sender: u64, kind: u64) {
+    voice.codec.push_vec(mut out, group_id)
+    out.push_u64_be(epoch)
+    out.push_byte(sender_kind.to_u8())
+    out.push_u32_be(sender.to_u32())
+    voice.codec.push_vec(mut out, [])
+    out.push_byte(kind.to_u8())
+}
+
+// Commits.
+
+/// The framed content of a commit. `path` is an encoded UpdatePath.
+pub fn commit_content(group_id: [u8], epoch: u64, sender: u64, references: Vec<Vec<u8>>, path: Option<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, group_id, epoch, MEMBER, sender, COMMIT)
+    let list = std.bytes.Bytes.new()
+    for reference in references {
+        list.push_byte(2)
+        voice.codec.push_vec(mut list, reference)
+    }
+    voice.codec.push_vec(mut out, list)
+    match path {
+        .Some(p) => {
+            out.push_byte(1)
+            out.push_bytes(p)
+        },
+        .None => out.push_byte(0),
+    }
+    voice.codec.done(move out)
+}
+
+/// A whole commit message.
+pub fn commit_message(content: [u8], signature: [u8], tag: [u8], membership_tag: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out)
+    out.push_bytes(content)
+    voice.codec.push_vec(mut out, signature)
+    voice.codec.push_vec(mut out, tag)
+    voice.codec.push_vec(mut out, membership_tag)
+    voice.codec.done(move out)
+}
+
+fn read_path(mut r: voice.codec.In) -> UpdatePath fails { voice.codec.Refused } {
+    let leaf = voice.mls_tree.read_leaf(mut r)?
+    let list = voice.codec.reading(voice.codec.vec(mut r)?)
+    let nodes: Vec<PathNode> = []
+    while voice.codec.left(list) > 0 {
+        let key = voice.codec.vec(mut list)?
+        let inner = voice.codec.reading(voice.codec.vec(mut list)?)
+        let secrets: Vec<Ciphertext> = []
+        while voice.codec.left(inner) > 0 {
+            let enc = voice.codec.vec(mut inner)?
+            secrets.push(Ciphertext { enc, body: voice.codec.vec(mut inner)? })
+        }
+        nodes.push(PathNode { key, secrets })
+    }
+    UpdatePath { leaf, nodes }
+}
+
+/// Reads a commit made by a member for this group and epoch. Its signature and tags are not checked.
+pub fn read_commit(bytes: [u8], group_id: [u8], epoch: u64) -> Commit fails { voice.codec.Refused } {
+    let r = voice.codec.reading(bytes)
+    let f = read_frame(mut r)?
+    check_place(f, group_id, epoch)?
+    if f.sender_kind != MEMBER || f.kind != COMMIT { fail voice.codec.refused("not a commit from a member") }
+    let list = voice.codec.reading(voice.codec.vec(mut r)?)
+    let references: Vec<Vec<u8>> = []
+    while voice.codec.left(list) > 0 {
+        if voice.codec.number(mut list, 1)? != 2 { fail voice.codec.refused("a commit holds a proposal of its own") }
+        references.push(voice.codec.vec(mut list)?)
+    }
+    let path: Option<UpdatePath> = match voice.codec.number(mut r, 1)? {
+        0 => .None,
+        1 => .Some(read_path(mut r)?),
+        _ => fail voice.codec.refused("a commit's path is malformed"),
+    }
+    let content = voice.codec.since(r, f.start)
+    let signature = voice.codec.vec(mut r)?
+    let tag = voice.codec.vec(mut r)?
+    let membership_tag = voice.codec.vec(mut r)?
+    voice.codec.finish(r)?
+    Commit { sender: f.sender, content, signature, tag, membership_tag, references, path }
+}
+
+/// What the confirmed transcript hash adds for a commit.
+pub fn transcript_part(content: [u8], signature: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(PUBLIC_MESSAGE.to_u16())
+    out.push_bytes(content)
+    voice.codec.push_vec(mut out, signature)
+    voice.codec.done(move out)
+}

@@ -1,0 +1,249 @@
+/// How the bits of a packet are shared out over the bands (section 4.3.3). Bits are in eighths.
+namespace opus.alloc
+
+const BANDS: u64 = 21
+const QUALITIES: u64 = 11
+const BIT: i64 = 8
+const FINE_OFFSET: i64 = 21
+const STEPS: i64 = 6
+const LOG2_FRAC: [i64; 24] = [0, 8, 13, 16, 19, 21, 23, 24, 26, 27, 28, 29, 30, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37, 37]
+
+pub struct Plan {
+    /// Bits for the shape of each band.
+    pub shape: Vec<i64>
+    /// Whole bits for the finer loudness step.
+    pub fine: Vec<i64>
+    /// Whether a band waits for the second round of spare bits.
+    pub late: Vec<bool>
+    pub balance: i64
+    pub coded: u64
+    /// From this band on both channels share one shape.
+    pub intensity: u64
+    pub dual: bool
+}
+
+pub struct Ask {
+    pub start: u64
+    pub end: u64
+    pub channels: u64
+    pub lm: u64
+    pub trim: i64
+    pub total: i64
+    /// Only for writing: the wished band and stereo kind, and how many bands were coded before.
+    pub intensity: u64 = 0
+    pub dual: bool = false
+    pub coded_before: u64 = 0
+}
+
+pub fn width(band: u64) -> i64 { (opus.celt_tables.BANDS[band + 1] - opus.celt_tables.BANDS[band]).to_i64() }
+
+/// The most each band can use.
+pub fn caps(lm: u64, channels: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(BANDS)
+    for i in 0..BANDS {
+        let n = width(i) << lm.to_i64()
+        out.push((opus.celt_tables.CACHE_CAPS[BANDS * (2 * lm + channels - 1) + i] + 64) * channels.to_i64() * n >> 2)
+    }
+    out
+}
+
+priv fn base(a: Ask, quality: u64, band: u64) -> i64 {
+    a.channels.to_i64() * width(band) * opus.celt_tables.ALLOCATION[quality * BANDS + band] << a.lm.to_i64() >> 2
+}
+
+priv fn trimmed(bits: i64, trim: i64) -> i64 { if bits > 0 { std.num.max(0, bits + trim) } else { bits } }
+
+/// Adds up the bands from the top, where a band under its threshold gets the least or nothing.
+priv fn sum_of(a: Ask, bits: Vec<i64>, thresh: Vec<i64>, cap: Vec<i64>) -> i64 {
+    let floor = a.channels.to_i64() * BIT
+    let done = false
+    let sum: i64 = 0
+    for back in 0..a.end - a.start {
+        let j = a.end - 1 - back
+        if bits[j] >= thresh[j] || done {
+            done = true
+            sum += std.num.min(bits[j], cap[j])
+        } else if bits[j] >= floor {
+            sum += floor
+        }
+    }
+    sum
+}
+
+struct Work { low: Vec<i64>, more: Vec<i64>, thresh: Vec<i64>, skip_start: u64 }
+
+/// Finds the two table rows that the packet lies between.
+priv fn between(a: Ask, total: i64, boosts: Vec<i64>, cap: Vec<i64>) -> Work {
+    let ch = a.channels.to_i64()
+    let lm = a.lm.to_i64()
+    let thresh: Vec<i64> = Vec.filled(BANDS, 0)
+    let trim: Vec<i64> = Vec.filled(BANDS, 0)
+    for j in a.start..a.end {
+        let n = width(j)
+        thresh[j] = std.num.max(ch * BIT, 3 * n << lm << 3 >> 4)
+        trim[j] = ch * n * (a.trim - 5 - lm) * (a.end - j - 1).to_i64() * (1 << (lm + 3)) >> 6
+        if n << lm == 1 { trim[j] = trim[j] - ch * BIT }
+    }
+    let lo: u64 = 1
+    let hi = QUALITIES - 1
+    let bits: Vec<i64> = Vec.filled(BANDS, 0)
+    while lo <= hi {
+        let mid = (lo + hi) >> 1
+        for j in a.start..a.end { bits[j] = trimmed(base(a, mid, j), trim[j]) + boosts[j] }
+        if sum_of(a, bits, thresh, cap) > total { hi = mid - 1 } else { lo = mid + 1 }
+    }
+    let above = lo
+    let below = lo - 1
+    let more: Vec<i64> = Vec.filled(BANDS, 0)
+    let skip_start = a.start
+    for j in a.start..a.end {
+        let one = trimmed(base(a, below, j), trim[j])
+        let two = trimmed(if above >= QUALITIES { cap[j] } else { base(a, above, j) }, trim[j])
+        if below > 0 { one += boosts[j] }
+        if boosts[j] > 0 { skip_start = j }
+        bits[j] = one
+        more[j] = std.num.max(0, two + boosts[j] - one)
+    }
+    Work { low: bits, more, thresh, skip_start }
+}
+
+/// Finds how far between the two rows the packet reaches.
+priv fn mixed(a: Ask, w: Work, cap: Vec<i64>, total: i64) -> Vec<i64> {
+    let lo: i64 = 0
+    let hi: i64 = 1 << STEPS
+    let bits: Vec<i64> = Vec.filled(BANDS, 0)
+    for _ in 0..STEPS {
+        let mid = (lo + hi) >> 1
+        for j in a.start..a.end { bits[j] = w.low[j] + (mid * w.more[j] >> STEPS) }
+        if sum_of(a, bits, w.thresh, cap) > total { hi = mid } else { lo = mid }
+    }
+    let floor = a.channels.to_i64() * BIT
+    let done = false
+    for back in 0..a.end - a.start {
+        let j = a.end - 1 - back
+        let t = w.low[j] + (lo * w.more[j] >> STEPS)
+        if t < w.thresh[j] && !done { t = if t >= floor { floor } else { 0 } } else { done = true }
+        bits[j] = std.num.min(t, cap[j])
+    }
+    bits
+}
+
+priv fn span(from: u64, to: u64) -> i64 { (opus.celt_tables.BANDS[to] - opus.celt_tables.BANDS[from]).to_i64() }
+
+/// Whether the encoder keeps the top band.
+priv fn worth_it(a: Ask, coded: u64, bits: i64) -> bool {
+    let depth: i64 = if coded <= 17 { 0 } else if coded - 1 < a.coded_before { 7 } else { 9 }
+    coded <= a.start + 2 || bits > depth * width(coded - 1) << a.lm.to_i64() << 3 >> 4
+}
+
+pub fn plan(mut c: opus.range.Coder, a: Ask, boosts: Vec<i64>, cap: Vec<i64>) -> Plan {
+    let ch = a.channels.to_i64()
+    let total = std.num.max(a.total, 0)
+    let skip_kept: i64 = if total >= BIT { BIT } else { 0 }
+    total -= skip_kept
+    let shared_kept: i64 = 0
+    let dual_kept: i64 = 0
+    if a.channels == 2 {
+        shared_kept = LOG2_FRAC[a.end - a.start]
+        if shared_kept > total { shared_kept = 0 } else {
+            total -= shared_kept
+            dual_kept = if total >= BIT { BIT } else { 0 }
+            total -= dual_kept
+        }
+    }
+    let w = between(a, total, boosts, cap)
+    let bits = mixed(a, w, cap, total)
+    let used: i64 = 0
+    for j in a.start..a.end { used += bits[j] }
+    let floor = ch * BIT
+    let coded = a.end
+    loop {
+        let j = coded - 1
+        if j <= w.skip_start {
+            total += skip_kept
+            break
+        }
+        let left = total - used
+        let each = left / span(a.start, coded)
+        left -= span(a.start, coded) * each
+        let rem = std.num.max(left - span(a.start, j), 0)
+        let mine = bits[j] + each * width(j) + rem
+        if mine >= std.num.max(w.thresh[j], floor + BIT) {
+            if opus.range.bit(mut c, c.writes && worth_it(a, coded, mine), 1) { break }
+            used += BIT
+            mine -= BIT
+        }
+        used -= bits[j] + shared_kept
+        if shared_kept > 0 { shared_kept = LOG2_FRAC[j - a.start] }
+        used += shared_kept
+        bits[j] = if mine >= floor { floor } else { 0 }
+        used += bits[j]
+        coded -= 1
+    }
+    let intensity: u64 = 0
+    if shared_kept > 0 {
+        let want = if c.writes { std.num.min(a.intensity, coded) - a.start } else { 0 }
+        intensity = a.start + opus.range.uint(mut c, want, coded + 1 - a.start)
+    }
+    if intensity <= a.start {
+        total += dual_kept
+        dual_kept = 0
+    }
+    let dual = dual_kept > 0 && opus.range.bit(mut c, a.dual, 1)
+    let left = total - used
+    let each = left / span(a.start, coded)
+    left -= span(a.start, coded) * each
+    for j in a.start..coded {
+        let extra = std.num.min(left, width(j))
+        bits[j] = bits[j] + each * width(j) + extra
+        left -= extra
+    }
+    split(a, move bits, cap, coded, intensity, dual)
+}
+
+/// Parts each band's bits into loudness and shape.
+priv fn split(a: Ask, move bits: Vec<i64>, cap: Vec<i64>, coded: u64, intensity: u64, dual: bool) -> Plan {
+    let ch = a.channels.to_i64()
+    let stereo = ch - 1
+    let lm = a.lm.to_i64()
+    let fine: Vec<i64> = Vec.filled(BANDS, 0)
+    let late: Vec<bool> = Vec.filled(BANDS, false)
+    let balance: i64 = 0
+    for j in a.start..coded {
+        let n = width(j) << lm
+        let bit = bits[j] + balance
+        let excess: i64 = 0
+        if n > 1 {
+            excess = std.num.max(bit - cap[j], 0)
+            let b = bit - excess
+            let den = ch * n + (if ch == 2 && n > 2 && !dual && j < intensity { 1 } else { 0 })
+            let logs = den * (opus.celt_tables.LOG_WIDTH[j] + lm * 8)
+            let offset = (logs >> 1) - den * FINE_OFFSET
+            if n == 2 { offset += den * 8 >> 2 }
+            if b + offset < den * 16 { offset += logs >> 2 } else if b + offset < den * 24 { offset += logs >> 3 }
+            let e = std.num.max(0, b + offset + den * 4) / den >> 3
+            if ch * e > b >> 3 { e = b >> stereo >> 3 }
+            e = std.num.min(e, opus.energy.MAX_FINE)
+            late[j] = e * den * 8 >= b + offset
+            fine[j] = e
+            bits[j] = b - ch * e * 8
+        } else {
+            excess = std.num.max(0, bit - ch * 8)
+            bits[j] = bit - excess
+            late[j] = true
+        }
+        if excess > 0 {
+            let extra = std.num.min(excess >> (stereo + 3), opus.energy.MAX_FINE - fine[j])
+            fine[j] = fine[j] + extra
+            late[j] = extra * ch * 8 >= excess - balance
+            excess -= extra * ch * 8
+        }
+        balance = excess
+    }
+    for j in coded..a.end {
+        fine[j] = bits[j] >> stereo >> 3
+        bits[j] = 0
+        late[j] = fine[j] < 1
+    }
+    Plan { shape: bits, fine, late, balance, coded, intensity, dual }
+}

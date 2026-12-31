@@ -1,0 +1,382 @@
+/// A whole call: takes orders, keeps the connection up and sends one packet every 20 ms.
+///
+/// `run` holds its thread until it is told to leave, so each call gets a thread of its own.
+namespace voice.call
+
+const NS_PER_MS: u64 = 1_000_000
+const NS_PER_SECOND: u64 = 1_000_000_000
+/// The longest wait before orders and sources are looked at again.
+const BEAT_NS: u64 = 20_000_000
+/// Being later than this starts the clock afresh rather than sending a burst.
+const MAX_LATE_NS: u64 = 200_000_000
+/// Silent packets that end a stretch of sound, so that listeners' decoders do not fill in.
+const SILENT_PACKETS: u64 = 5
+/// A track without a packet for this long is reported as stuck.
+pub const STUCK_MS: u64 = 10_000
+const REPORT_NS: u64 = 100_000_000
+const MAX_RESUMES: u64 = 3
+/// The session can be carried on after this code, and after any that is not Discord's own.
+const SERVER_CRASHED: u16 = 4015
+const FIRST_OWN_CODE: u16 = 4000
+
+/// A track to play. `id` comes back in reports.
+pub struct Track { id: u64, source: voice.source.Source, start_ms: u64, end_ms: Option<u64>, paused: bool }
+
+pub enum Order {
+    /// Joins, or moves to another server.
+    Join { place: voice.gateway.Place }
+    Play { track: Track }
+    Stop
+    Pause { on: bool }
+    Seek { ms: u64 }
+    EndAt { ms: Option<u64> }
+    /// Sets volume and filters, for this track and those after it.
+    Tone { settings: voice.tone.Settings }
+    Leave
+}
+
+pub enum Report {
+    /// How things stand, several times a second. `track` is 0 when none is loaded.
+    State { track: u64, position_ms: u64, connected: bool, ping_ms: i64 }
+    Finished { track: u64 }
+    Failed { track: u64, why: str }
+    Stuck { track: u64 }
+    /// The voice connection ended and will not come back by itself.
+    Closed { code: u16, reason: str, by_remote: bool }
+    Note { why: str }
+}
+
+/// A report, and which call it is about.
+pub struct Message { call: u64, report: Report }
+
+/// A call for a thread to take on.
+pub linear struct Job { call: u64, orders: std.sync.Channel<Order> }
+
+/// Queues a call and answers with the way to send it orders. Closing that ends the call.
+pub fn hire(jobs: std.sync.Channel<Job>, call: u64) -> std.sync.Sink<Order> {
+    let orders = std.sync.Channel.unbounded<Order>()
+    let desk = orders.sink()
+    let queued = jobs.send(Job { call, orders: move orders })
+    match move queued {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => turn_down(move item),
+    }
+    desk
+}
+
+/// Refuses a call that no thread took.
+pub fn turn_down(move job: Job) {
+    let Job { orders, .. } = move job
+    std.sync.Channel.release(move orders)
+}
+
+/// Takes the next call from `jobs` and runs it to its end; meant to be forked once per call.
+pub fn work(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Message>, local: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Fs, http.HostLookup, tls.Tls } {
+    let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let Job { call, orders } = move job
+    run(call, move orders, out.sink(), local)
+}
+
+/// The track being played. `heard` is when it last had a packet.
+priv struct Playing { track: Track, deck: voice.deck.Deck, heard: u64, stuck: bool }
+
+/// When things happen: the next packet, the next report, and silent packets still to send.
+@derive(Copy)
+priv struct Pace { due: u64, report: u64, silent: u64, sounding: bool, resumes: u64 }
+
+priv struct Call {
+    id: u64,
+    local: bool,
+    out: std.sync.Sink<Message>,
+    link: Option<voice.link.Link>,
+    tap: voice.source.Tap,
+    playing: Option<Playing>,
+    tone: voice.tone.Tone,
+    pace: Pace,
+}
+
+priv fn tell(c: Call, report: Report) {
+    match move c.out.send(Message { call: c.id, report: report.clone() }) {
+        .Ok(_) => {},
+        // Nobody listens any more, and then the orders end too.
+        .Err(_) => {},
+    }
+}
+
+priv fn hang_up(mut c: Call) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    match move std.mem.take(mut c.link) {
+        .Some(l) => voice.link.close(move l),
+        .None => {},
+    }
+}
+
+priv fn put_link(mut c: Call, move l: voice.link.Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    match move std.mem.replace(mut c.link, .Some(move l)) {
+        .Some(old) => voice.link.close(move old),
+        .None => {},
+    }
+}
+
+priv fn join(mut c: Call, move place: voice.gateway.Place) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    hang_up(mut c)
+    c.pace.resumes = 0
+    let opened = try voice.link.open(move place, c.local)
+    match move opened {
+        .Ok(l) => put_link(mut c, move l),
+        .Err(e) => tell(c, .Closed { code: e.code, reason: e.reason, by_remote: e.by_remote }),
+    }
+}
+
+/// Lets the sound die away instead of cutting it.
+priv fn hush(mut c: Call) {
+    if c.pace.sounding {
+        c.pace.silent = SILENT_PACKETS
+        voice.tone.pause(mut c.tone)
+    }
+    c.pace.sounding = false
+}
+
+/// Drops the track. The caller reports why.
+priv fn unload(mut c: Call) needs { std.sys.Process } {
+    voice.source.stop(mut c.tap)
+    c.playing = .None
+    hush(mut c)
+}
+
+priv fn load(mut c: Call, t: Track) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    unload(mut c)
+    voice.tone.jump(mut c.tone)
+    let deck = voice.deck.create(t.start_ms)
+    let started = try voice.source.start(mut c.tap, t.source, mut deck)
+    match move started {
+        .Ok(_) => c.playing = .Some(Playing { track: t.clone(), deck, heard: std.sys.Clock.now(), stuck: false }),
+        .Err(e) => tell(c, .Failed { track: t.id, why: e.why }),
+    }
+}
+
+/// Moves within the track, reading it again from the start when that part is gone.
+priv fn seek(mut c: Call, ms: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(p) = std.mem.take(mut c.playing) else { return }
+    hush(mut c)
+    p.heard = std.sys.Clock.now()
+    p.stuck = false
+    if voice.deck.seek(mut p.deck, ms) {
+        voice.tone.jump(mut c.tone)
+        c.playing = .Some(p)
+        return
+    }
+    let again = p.track.clone()
+    again.start_ms = ms
+    load(mut c, again)
+}
+
+/// Changes something about the track that is loaded.
+priv fn change(mut c: Call, how: (mut Track) -> ()) needs { std.sys.Clock } {
+    let .Some(p) = std.mem.take(mut c.playing) else { return }
+    how(mut p.track)
+    p.heard = std.sys.Clock.now()
+    if p.track.paused { hush(mut c) }
+    c.playing = .Some(p)
+}
+
+/// Carries out an order; `false` ends the call.
+priv fn obey(mut c: Call, move o: Order) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Fs, http.HostLookup, tls.Tls } {
+    match move o {
+        .Join { place } => join(mut c, move place),
+        .Play { track } => load(mut c, track),
+        .Stop => unload(mut c),
+        .Pause { on } => change(mut c, { mut t => t.paused = on }),
+        .Seek { ms } => seek(mut c, ms),
+        .EndAt { ms } => change(mut c, { mut t => t.end_ms = ms }),
+        .Tone { settings } => {
+            let done = try voice.tone.set(mut c.tone, settings)
+            if done is .Err(e) { tell(c, .Note { why: "the filters stay as they were: ${e.why}" }) }
+        },
+        .Leave => return false,
+    }
+    true
+}
+
+/// Reads more of the track, and notices when it is over or does not come.
+priv fn feed(mut c: Call) needs { std.sys.Process, std.sys.Clock } {
+    let .Some(p) = std.mem.take(mut c.playing) else { return }
+    let id = p.track.id
+    let pumped = try voice.source.pump(mut c.tap, mut p.deck)
+    if pumped is .Err(e) {
+        unload(mut c)
+        tell(c, .Failed { track: id, why: e.why })
+        return
+    }
+    let at_end = p.track.end_ms is .Some(end) && voice.deck.position(p.deck) >= end
+    if at_end || voice.deck.is_over(p.deck) && !voice.tone.holds(c.tone) {
+        let cut: Option<str> = if at_end { .None } else { c.tap.cut.clone() }
+        unload(mut c)
+        match cut {
+            .Some(why) => tell(c, .Failed { track: id, why: "the sound was cut off: $why" }),
+            .None => tell(c, .Finished { track: id }),
+        }
+        return
+    }
+    let now = std.sys.Clock.now()
+    if voice.deck.peek(mut p.deck).is_some() || p.track.paused {
+        p.heard = now
+        p.stuck = false
+    } else if !p.stuck && now - p.heard > STUCK_MS * NS_PER_MS {
+        p.stuck = true
+        tell(c, .Stuck { track: id })
+    }
+    c.playing = .Some(p)
+}
+
+/// What the next packet should be; nothing when there is no sound to send now.
+priv fn next_packet(mut c: Call) -> Option<Vec<u8>> {
+    if c.pace.silent > 0 { return .Some(voice.opus.SILENCE.to_vec()) }
+    let .Some(p) = std.mem.take(mut c.playing) else { return .None }
+    let over = p.track.end_ms is .Some(end) && voice.deck.position(p.deck) >= end
+    let out: Option<Vec<u8>> = if p.track.paused || over { .None } else { voice.tone.next(mut c.tone, mut p.deck) }
+    c.playing = .Some(p)
+    // The source has run dry in the middle of the sound.
+    if out.is_none() { hush(mut c) }
+    out
+}
+
+/// Notes that the packet from `next_packet` went out.
+priv fn sent(mut c: Call, samples: u64) {
+    c.pace.due += samples * NS_PER_SECOND / voice.opus.RATE
+    if c.pace.silent > 0 {
+        c.pace.silent -= 1
+        return
+    }
+    c.pace.sounding = true
+    let .Some(p) = std.mem.take(mut c.playing) else { return }
+    voice.tone.sent(mut c.tone, mut p.deck)
+    c.playing = .Some(p)
+}
+
+/// Sends every packet that is due.
+priv fn play_due(mut c: Call, mut l: voice.link.Link) needs { std.sys.Net, std.sys.Clock } fails { voice.link.Lost } {
+    let now = std.sys.Clock.now()
+    if now > c.pace.due + MAX_LATE_NS { c.pace.due = now }
+    while c.pace.due <= now {
+        let packet = next_packet(mut c)
+        if packet.is_none() && c.pace.silent > 0 { continue }
+        let .Some(opus) = packet else {
+            c.pace.due = now
+            return
+        }
+        let samples = voice.opus.samples(opus) ?? voice.opus.USUAL_SAMPLES
+        if !voice.link.play(mut l, opus, samples)? {
+            c.pace.due = now
+            return
+        }
+        sent(mut c, samples)
+    }
+}
+
+/// One round with the connection: sound first, then messages until the next packet is due.
+priv fn converse(mut c: Call, mut l: voice.link.Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { voice.link.Lost } {
+    // An answered heartbeat means that the connection works again.
+    if l.gate.ping >= 0 { c.pace.resumes = 0 }
+    if voice.link.is_ready(l) { play_due(mut c, mut l)? }
+    let now = std.sys.Clock.now()
+    let until = if c.pace.due > now { std.num.min(c.pace.due, now + BEAT_NS) } else { now + BEAT_NS }
+    voice.link.turn(mut l, until)?
+}
+
+/// The connection broke: carries the session on when Discord allows that, else reports it.
+priv fn recover(mut c: Call, move l: voice.link.Link, why: voice.link.Lost) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let worth = why.code < FIRST_OWN_CODE || why.code == SERVER_CRASHED
+    if !worth || c.pace.resumes == MAX_RESUMES || !voice.link.is_ready(l) {
+        voice.link.close(move l)
+        tell(c, .Closed { code: why.code, reason: why.reason.clone(), by_remote: why.by_remote })
+        return
+    }
+    c.pace.resumes += 1
+    tell(c, .Note { why: "voice connection dropped (${why.code} ${why.reason}); resuming" })
+    let again = try voice.link.resume(move l, c.local)
+    match move again {
+        .Ok(fresh) => put_link(mut c, move fresh),
+        .Err(e) => tell(c, .Closed { code: e.code, reason: e.reason, by_remote: e.by_remote }),
+    }
+}
+
+priv fn network(mut c: Call, orders: std.sync.Channel<Order>) -> Option<Order> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    match move std.mem.take(mut c.link) {
+        .Some(l) => {
+            let done = try converse(mut c, mut l)
+            for why in std.mem.take(mut l.notes) { tell(c, .Note { why: why.clone() }) }
+            match move done {
+                .Ok(_) => put_link(mut c, move l),
+                .Err(e) => recover(mut c, move l, e),
+            }
+            .None
+        },
+        // Without a connection there is nothing to wait for but orders.
+        .None => match move orders.recv_timeout(BEAT_NS) {
+            .Ok(o) => .Some(o.clone()),
+            .Err(.Timeout) => .None,
+            .Err(.Closed) => .Some(.Leave),
+        },
+    }
+}
+
+priv fn report(mut c: Call) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < c.pace.report { return }
+    c.pace.report = now + REPORT_NS
+    let track: u64 = 0
+    let position: u64 = 0
+    if c.playing is .Some(p) {
+        track = p.track.id
+        position = voice.deck.position(p.deck)
+    }
+    let connected = false
+    let ping: i64 = -1
+    if c.link is .Some(l) {
+        connected = voice.link.is_ready(l)
+        ping = l.gate.ping
+    }
+    tell(c, .State { track, position_ms: position, connected, ping_ms: ping })
+}
+
+/// Takes the orders that wait; `false` ends the call.
+priv fn take_orders(mut c: Call, orders: std.sync.Channel<Order>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Fs, http.HostLookup, tls.Tls } {
+    loop {
+        let next = orders.try_recv()
+        match move next {
+            .Ok(o) => {
+                if !obey(mut c, o.clone()) { return false }
+            },
+            .Err(.Empty) => return true,
+            .Err(.Closed) => return false,
+        }
+    }
+}
+
+/// Runs a call until it is told to leave or its orders are closed. `local` is for tests only: it
+/// allows an unencrypted gateway on this machine.
+pub fn run(id: u64, move orders: std.sync.Channel<Order>, move out: std.sync.Sink<Message>, local: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.sys.Fs, http.HostLookup, tls.Tls } {
+    let pace = Pace { due: 0, report: 0, silent: 0, sounding: false, resumes: 0 }
+    let c = Call { id, local, out: move out, link: .None, tap: voice.source.idle(), playing: .None, tone: voice.tone.plain(), pace }
+    loop {
+        if !take_orders(mut c, orders) { break }
+        feed(mut c)
+        let waited = network(mut c, orders)
+        match move waited {
+            .Some(o) => {
+                if !obey(mut c, move o) { break }
+            },
+            .None => {},
+        }
+        report(mut c)
+    }
+    hang_up(mut c)
+    let Call { out: sink, link, tap, .. } = move c
+    match move link {
+        .Some(l) => voice.link.close(move l),
+        .None => {},
+    }
+    voice.source.close(move tap)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move orders)
+}

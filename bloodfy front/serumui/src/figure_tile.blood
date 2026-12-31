@@ -1,0 +1,38 @@
+/// Tile with one large figure at its foot, for a page of numbers of unequal weight.
+namespace serumui.components
+
+@derive(Copy, Eq) pub enum TileTone { Plain, Light, Accent, Deep }
+
+pub struct FigureTile {
+    pub label: str
+    pub value: str
+    pub detail: str = ""
+    pub tone: TileTone = .Plain
+    pub size: f32 = 46.0
+}
+
+pub fn figure_tile<Msg>(mut v: ui.View<Msg>, key: str, t: FigureTile, w: f32, h: f32, p: serumui.Palette) {
+    let (bg, ink) = match t.tone {
+        .Plain => (p.raised, p.text)
+        .Light => (p.text, p.bg)
+        .Accent => (p.accent, ui.Color.from_rgb(0xffffffu32, 1.0))
+        .Deep => (p.sunken, p.text)
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        gradient: if t.tone == .Deep { .Some(ui.Gradient { from: p.selected, to: p.bg.with_alpha(std.num.min(p.surface.a + 0.4, 1.0)), vertical: true }) } else { .None }
+        radius: 18.0
+        pad: ui.Insets.xy(20.0, 18.0)
+        clip_children: true
+    })
+    let quiet = if t.tone == .Accent { ink } else { ink.with_alpha(0.74) }
+    let label_sid = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(quiet) })
+    let value_sid = v.style(ui.Style { font: ui.Font.sized(t.size, ui.FACE_BOLD), color: .Some(ink) })
+    let detail_sid = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(quiet) })
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.text("label", t.label, label_sid)
+        v.spacer("push", .Fill, .Fill)
+        v.text("value", t.value, value_sid)
+        if t.detail != "" { v.text("detail", t.detail, detail_sid) }
+    }
+}

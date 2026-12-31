@@ -1,0 +1,532 @@
+/// The player without a face: a program such as Bloodfy sends it orders and reads its news. It plays one
+/// song at a time; what comes next is up to the program.
+///
+/// `run` holds its thread, so fork it. It opens no window and prints nothing.
+namespace bloodlink.engine
+
+/// Where a song comes from. YouTube sends only about the first minute of a song; then a copy from Audius or the
+/// Archive goes on in its place where there is one. A station of `.Radio` has no end. `.Server` is the
+/// listener's own music server.
+@derive(Copy, Eq)
+pub enum Place { YouTube, Audius, Archive, Commons, Radio, Server, File }
+
+/// A song that can be played, now or, when a program keeps it, another day. `id` is a video's id, an
+/// address, an entry of the Archive or `ENTRY/FILE`, a station, what the listener's server calls it, or a file's path. `length_ms` is 0 when it is not known, and `cover`, the
+/// address of a picture, is empty when there is none. For `.Server` that address opens the server, so never keep it.
+@derive(Eq)
+pub struct Song { pub place: Place, pub id: str, pub title: str, pub artist: str, pub length_ms: u64, pub cover: str = "" }
+
+pub enum Order {
+    /// Searches, or for `.File` looks at the file with that path. YouTube also takes addresses of videos and
+    /// playlists. `ask` comes back with the answer.
+    Find { ask: u64, place: Place, words: str, count: u64 }
+    /// Plays a song in place of the present one. `serial` comes back in the news; give each play its own.
+    Play { serial: u64, song: Song, start_ms: u64 }
+    Pause { on: bool }
+    Seek { ms: u64 }
+    /// In percent, up to 200.
+    Volume { percent: u64 }
+    /// Which music server `.Server` means from now on; the news tell whether it lets the listener in.
+    Server { server: Option<music.subsonic.Server> }
+    Stop
+    /// Ends `run`.
+    Quit
+}
+
+pub enum News {
+    /// How the song stands: at each change, and four times a second while it plays. `arrived_ms`
+    /// is how much of it can be played or skipped to by now.
+    State { serial: u64, mood: bloodlink.playback.Mood, place_ms: u64, length_ms: u64, arrived_ms: u64 }
+    /// The song is over. `cut` says why, when it broke off early.
+    Finished { serial: u64, cut: Option<str> }
+    Failed { serial: u64, why: str }
+    /// The place that was asked for cannot be reached, because the source stopped sending after `until_ms`.
+    /// The song goes on where it was.
+    Short { serial: u64, until_ms: u64 }
+    Found { ask: u64, songs: Vec<Song> }
+    NotFound { ask: u64, why: str }
+    /// The entry of the Archive that plays has these songs. The first one is what is heard.
+    Parts { serial: u64, songs: Vec<Song> }
+    /// The song goes on as this copy of it, because its own source stopped sending.
+    Replaced { serial: u64, song: Song }
+    /// Whether the music server lets the listener in, or why not.
+    Server { why: Option<str> }
+}
+
+enum Job {
+    Find { ask: u64, place: Place, words: str, count: u64, server: Option<music.subsonic.Server> }
+    /// `run` numbers what the player does; a song is given up once another run has begun.
+    Fetch { run: u64, serial: u64, song: Song, server: Option<music.subsonic.Server> }
+    /// Fetches a copy of a song from elsewhere.
+    Replace { run: u64, song: Song }
+    Check { server: music.subsonic.Server }
+}
+
+/// The run that the player is at, for the threads that fetch.
+struct Now { run: u64 }
+
+/// A file that can be heard while it is written. `head` bytes come before its sound.
+struct Grown { path: str, total: u64, kind: speaker.Kind, head: u64, length_ms: u64, is_live: bool }
+
+/// What a fetching thread tells. `stand_in` is the copy that is fetched in place of the wanted song.
+enum Fetched {
+    Opened { run: u64, path: str }
+    Began { run: u64, grown: Grown, stand_in: Option<Song> }
+    Ended { run: u64, path: str, got: std.Result<(), music.Trouble>, length_ms: u64, stand_in: Option<Song> }
+}
+
+/// What the engine is run with. `tool` starts what streams from YouTube: this very program with the word
+/// `youtube`, whose `main` then has to call `bloodlink.youtube_tool`, or yt-dlp. `folder` is for songs while they
+/// play, such as `std.sys.temp_dir()`; threads cannot look that up for themselves. `own_clients` lets the engine
+/// reach stations and the listener's server with clients of its own, which allow plain connections.
+pub struct Setup { pub tool: Vec<str>, pub folder: str, pub own_clients: bool = true }
+
+/// So that a search can go on while a song is fetched and an old one is being given up.
+const FINDERS: u64 = 3
+/// Bytes of sound that have to be there before a growing file is opened: two of Windows' reads.
+const START: u64 = 131_072
+const NAP_NS: u64 = 10_000_000
+/// Without a song only orders matter.
+const IDLE_NS: u64 = 50_000_000
+const REPORT_MS: u64 = 250
+
+/// The song that was asked for last.
+priv struct Wanted { serial: u64, song: Song, start_ms: u64, length_ms: u64 }
+
+/// A song that is being fetched for this run, or was. `done` tells that its file is whole.
+priv struct Load { path: str, grown: Option<Grown>, done: bool, stand_in: Option<Song>, length_ms: u64 }
+
+/// How the search for a copy of the wanted song stands.
+@derive(Copy, Eq)
+priv enum Hunt { Unasked, Asked, Vain }
+
+/// Why a song broke off, and whether it could not be played at all.
+priv struct Break { why: str, is_failure: bool }
+
+/// A file of a fetched song. It is removed when nobody writes or plays it any more.
+priv struct Leaf { path: str, is_written: bool }
+
+/// What was told last, with times in quarters of a second.
+@derive(Copy, Eq)
+priv struct Told { serial: u64, mood: bloodlink.playback.Mood, place: u64, length_ms: u64, arrived: u64 }
+
+priv linear struct Desk {
+    setup: Setup,
+    server: Option<music.subsonic.Server>,
+    now: std.sync.Shared<std.sync.Mutex<Now>>,
+    run: u64,
+    load: Option<Load>,
+    hunt: Hunt,
+    /// How YouTube's song broke off, while a copy of it is waited for.
+    broke: Option<Break>,
+    leaves: Vec<Leaf>,
+    wanted: Option<Wanted>,
+    playing: Option<bloodlink.playback.Playback>,
+    volume: u64,
+    paused: bool,
+    /// A place in the song that has not arrived yet, to go to when it has.
+    goal: Option<u64>,
+    /// The last state that was told.
+    told: Option<Told>,
+}
+
+priv fn say(news: std.sync.Channel<News>, move what: News) {
+    // Nobody reads any more; then an order to quit follows.
+    let _ = news.send(move what)
+}
+
+/// Ends the sound, but keeps the song wanted.
+priv fn hush(mut d: Desk) needs { speaker.Windows, std.sys.Process } {
+    match move std.mem.take(mut d.playing) {
+        .Some(p) => bloodlink.playback.close(move p),
+        .None => {},
+    }
+}
+
+/// Removes the files that are no longer needed.
+priv fn sweep(mut d: Desk) needs { std.sys.Fs } {
+    let kept: Vec<Leaf> = []
+    for l in d.leaves {
+        let is_used = l.is_written || (d.load is .Some(x) && x.path == l.path)
+        // One that cannot be removed now is tried again with the next song.
+        if is_used || (try std.sys.Fs.remove(l.path)).is_err() { kept.push(l.clone()) }
+    }
+    d.leaves = move kept
+}
+
+/// Drops the song and what belongs to it.
+priv fn unload(mut d: Desk) needs { speaker.Windows, std.sys.Process, std.sys.Fs } {
+    hush(mut d)
+    d.run += 1
+    let run = d.run
+    std.sync.Shared.with_mutex(d.now) { n => n.run = run }
+    d.wanted = .None
+    d.load = .None
+    d.hunt = .Unasked
+    d.broke = .None
+    d.told = .None
+    d.goal = .None
+    sweep(mut d)
+}
+
+priv fn fail_song(mut d: Desk, news: std.sync.Channel<News>, why: str) needs { speaker.Windows, std.sys.Process, std.sys.Fs } {
+    let serial = if d.wanted is .Some(w) { w.serial } else { 0 }
+    unload(mut d)
+    say(news, .Failed { serial, why: why.clone() })
+}
+
+/// Lets the wanted song be heard.
+priv fn start(mut d: Desk, news: std.sync.Channel<News>, what: bloodlink.supply.What, length_ms: u64)
+    needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(w) = std.mem.take(mut d.wanted) else { return }
+    if length_ms > 0 { w.length_ms = length_ms }
+    let done = try opened(what, w, d.volume, d.paused)
+    d.wanted = .Some(w)
+    match move done {
+        .Ok(p) => put(mut d, move p),
+        .Err(e) => if can_go_on(d) {
+            let at_ms = if d.wanted is .Some(x) { x.start_ms } else { 0 }
+            leave(mut d, e.why, at_ms, true)
+        } else { fail_song(mut d, news, e.why) },
+    }
+}
+
+/// Opens a song for the ear.
+priv fn opened(what: bloodlink.supply.What, w: Wanted, volume: u64, paused: bool) -> bloodlink.playback.Playback
+    needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { music.Trouble } {
+    let p = bloodlink.playback.open(what, w.length_ms, volume, w.start_ms) catch {
+        voice.codec.Refused { why } => fail music.Trouble { why: why.clone() },
+        speaker.Trouble { why } => fail music.Trouble { why: why.clone() },
+    }
+    if paused { bloodlink.playback.pause(mut p, true) }
+    move p
+}
+
+/// Moves a song on.
+priv fn moved(mut p: bloodlink.playback.Playback) -> Option<bloodlink.playback.Ended>
+    needs { speaker.Windows, std.sys.Process, std.sys.Clock } fails { music.Trouble } {
+    bloodlink.playback.step(mut p) catch {
+        voice.codec.Refused { why } => fail music.Trouble { why: why.clone() },
+        speaker.Trouble { why } => fail music.Trouble { why: why.clone() },
+    }
+}
+
+/// Starts a file, whoever it belongs to.
+priv fn start_file(mut d: Desk, news: std.sync.Channel<News>, path: str) needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match try bloodlink.supply.file(path) {
+        .Ok(found) => start(mut d, news, found.0, found.1),
+        .Err(e) => fail_song(mut d, news, e.why),
+    }
+}
+
+priv fn play(mut d: Desk, news: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, move w: Wanted) needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    unload(mut d)
+    d.paused = false
+    let song = w.song.clone()
+    let serial = w.serial
+    d.wanted = .Some(w)
+    match song.place {
+        .File => start_file(mut d, news, song.id),
+        .YouTube => {
+            if !voice.youtube.is_id(song.id) { return fail_song(mut d, news, "this is no video of YouTube") }
+            start(mut d, news, .Opus { source: .Program { line: voice.youtube.stream_line(d.setup.tool, song.id) } }, 0)
+        },
+        .Audius | .Archive | .Commons | .Radio | .Server => {
+            let _ = jobs.send(.Fetch { run: d.run, serial, song, server: d.server.clone() })
+        },
+    }
+}
+
+/// Takes in what a fetching thread tells.
+priv fn take(mut d: Desk, news: std.sync.Channel<News>, f: Fetched) needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match f {
+        .Opened { path, .. } => d.leaves.push(Leaf { path: path.clone(), is_written: true }),
+        .Began { run, grown, stand_in } => if run == d.run && d.load.is_none() {
+            d.load = .Some(Load { path: grown.path.clone(), grown: .Some(grown.clone()), done: false, stand_in: stand_in.clone(), length_ms: grown.length_ms })
+        },
+        .Ended { run, path, got, length_ms, stand_in } => {
+            for i in 0..d.leaves.len() { if d.leaves[i].path == path { d.leaves[i].is_written = false } }
+            if run == d.run { ended(mut d, news, path, got, length_ms, stand_in) }
+            sweep(mut d)
+        },
+    }
+}
+
+/// Whether the ear is on the file that is or was fetched, and not still on YouTube's stream.
+priv fn on_load(d: Desk) -> bool { d.playing.is_some() && d.load.is_some() && d.wanted is .Some(w) && w.song.place != .YouTube }
+
+priv fn ended(mut d: Desk, news: std.sync.Channel<News>, path: str, got: std.Result<(), music.Trouble>, length_ms: u64, stand_in: Option<Song>)
+    needs { speaker.Windows, std.sys.Process, std.sys.Fs } {
+    if on_load(d) {
+        // What is here is played to its end.
+        let why: Option<str> = if got is .Err(e) { .Some(e.why.clone()) } else { .None }
+        match move std.mem.take(mut d.playing) {
+            .Some(p) => {
+                bloodlink.playback.over(mut p, why)
+                put(mut d, move p)
+            },
+            .None => {},
+        }
+        return
+    }
+    match got {
+        .Ok(_) => {
+            let grown: Option<Grown> = if d.load is .Some(l) { l.grown.clone() } else { .None }
+            d.load = .Some(Load { path: path.clone(), grown, done: true, stand_in: stand_in.clone(), length_ms })
+        },
+        .Err(e) => {
+            d.load = .None
+            if d.wanted is .Some(w) && w.song.place != .YouTube { return fail_song(mut d, news, e.why) }
+            d.hunt = .Vain
+        },
+    }
+}
+
+/// Bytes of a growing file that have to be there to hear it from `from_ms` on.
+fn needed(g: Grown, from_ms: u64) -> u64 {
+    if g.total == 0 { return g.head + START }
+    if g.length_ms == 0 { return std.num.min(g.head + START, g.total) }
+    let before = (std.num.min(from_ms, g.length_ms).to_f64() / g.length_ms.to_f64() * g.total.to_f64()).to_u64()
+    std.num.min(g.head + before + if before > 0 { 2 * START } else { START }, g.total)
+}
+
+priv fn is_enough(g: Grown, from_ms: u64) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(g.path) catch { std.sys.IoError { .. } => return false }
+    st.len >= needed(g, from_ms)
+}
+
+/// Starts the fetched song once enough of it is here, in place of YouTube's when that broke off.
+priv fn begin_load(mut d: Desk, news: std.sync.Channel<News>) needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(l) = d.load.clone() else { return }
+    let .Some(w) = d.wanted.clone() else { return }
+    if d.playing.is_some() || (w.song.place == .YouTube && d.broke.is_none()) { return }
+    if !l.done && !(l.grown is .Some(g) && is_enough(g, w.start_ms)) { return }
+    if w.song.place == .YouTube && l.stand_in is .Some(other) {
+        w.song = other.clone()
+        w.length_ms = l.length_ms
+        d.wanted = .Some(w.clone())
+        d.broke = .None
+        say(news, .Replaced { serial: w.serial, song: other.clone() })
+    }
+    if l.done { return start_file(mut d, news, l.path) }
+    let .Some(g) = l.grown.clone() else { return }
+    let length_ms = if g.length_ms > 0 { g.length_ms } else { w.length_ms }
+    let done = try opened(.Growing { path: g.path.clone(), total: g.total, kind: g.kind, length_ms }, w, d.volume, d.paused)
+    match move done {
+        .Ok(p) => put(mut d, move p),
+        // Windows may still make sense of it when it is whole.
+        .Err(e) => if g.is_live { fail_song(mut d, news, e.why) } else { d.load = .Some(Load { grown: .None, ..l }) },
+    }
+}
+
+/// Looks for a copy of a song from YouTube as soon as it is known that its stream broke off.
+priv fn look_ahead(mut d: Desk, jobs: std.sync.Channel<Job>) {
+    if d.hunt != .Unasked { return }
+    let is_cut = d.playing is .Some(p) && bloodlink.playback.cut(p).is_some()
+    if !is_cut && d.broke.is_none() { return }
+    let .Some(w) = d.wanted else { return }
+    if w.song.place != .YouTube { return }
+    d.hunt = .Asked
+    let _ = jobs.send(.Replace { run: d.run, song: w.song.clone() })
+}
+
+/// Leaves YouTube's song, to go on with a copy from `at_ms`.
+priv fn leave(mut d: Desk, why: str, at_ms: u64, is_failure: bool) needs { speaker.Windows, std.sys.Process } {
+    hush(mut d)
+    d.goal = .None
+    d.broke = .Some(Break { why: why.clone(), is_failure })
+    if d.wanted.clone() is .Some(w) { d.wanted = .Some(Wanted { start_ms: at_ms, ..w }) }
+}
+
+/// Ends a song that broke off when there is no copy to go on with.
+priv fn give_up(mut d: Desk, news: std.sync.Channel<News>) needs { speaker.Windows, std.sys.Process, std.sys.Fs } {
+    if d.hunt != .Vain || d.playing.is_some() { return }
+    let .Some(b) = d.broke.clone() else { return }
+    if b.is_failure { return fail_song(mut d, news, b.why) }
+    let serial = if d.wanted is .Some(w) { w.serial } else { 0 }
+    unload(mut d)
+    say(news, .Finished { serial, cut: .Some(b.why.clone()) })
+}
+
+/// Whether a copy may take the place of the song.
+priv fn can_go_on(d: Desk) -> bool { d.wanted is .Some(w) && w.song.place == .YouTube && (d.load.is_some() || d.hunt != .Vain) }
+
+/// What becomes of a jump to a place that the source will never send.
+priv fn far(mut d: Desk, news: std.sync.Channel<News>, ms: u64, until_ms: u64) needs { speaker.Windows, std.sys.Process } {
+    if can_go_on(d) {
+        if d.load.is_some() { return leave(mut d, "YouTube stopped sending", ms, false) }
+        // The song plays on while a copy is looked for.
+        d.goal = .Some(ms)
+        return
+    }
+    if d.wanted is .Some(w) { say(news, .Short { serial: w.serial, until_ms }) }
+}
+
+priv fn seek(mut d: Desk, news: std.sync.Channel<News>, ms: u64) needs { speaker.Windows, std.sys.Process, std.sys.Fs } {
+    match move std.mem.take(mut d.playing) {
+        .Some(p) => {
+            let done = try bloodlink.playback.seek(mut p, ms)
+            let until_ms = bloodlink.playback.arrived(p)
+            put(mut d, move p)
+            d.goal = .None
+            match done {
+                .Ok(.Here) => {},
+                .Ok(.Soon) => d.goal = .Some(ms),
+                .Ok(.Never) => far(mut d, news, ms, until_ms),
+                .Err(e) => fail_song(mut d, news, e.why),
+            }
+        },
+        // It is still being fetched.
+        .None => if std.mem.take(mut d.wanted) is .Some(w) { d.wanted = .Some(Wanted { start_ms: ms, ..w }) },
+    }
+}
+
+priv fn put(mut d: Desk, move p: bloodlink.playback.Playback) needs { speaker.Windows, std.sys.Process } {
+    match move std.mem.replace(mut d.playing, .Some(move p)) {
+        .Some(old) => bloodlink.playback.close(move old),
+        .None => {},
+    }
+}
+
+/// Brings the song that plays in line with volume and pause.
+priv fn tune(mut d: Desk) needs { speaker.Windows, std.sys.Process } {
+    match move std.mem.take(mut d.playing) {
+        .Some(p) => {
+            bloodlink.playback.set_volume(mut p, d.volume)
+            if bloodlink.playback.is_paused(p) != d.paused { bloodlink.playback.pause(mut p, d.paused) }
+            put(mut d, move p)
+        },
+        .None => {},
+    }
+}
+
+/// Carries out an order; `false` for the one to quit.
+priv fn obey(mut d: Desk, news: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, o: Order) -> bool needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match o {
+        .Find { ask, place, words, count } => {
+            let _ = jobs.send(.Find { ask, place, words: words.clone(), count, server: d.server.clone() })
+        },
+        .Play { serial, song, start_ms } => play(mut d, news, jobs, move Wanted { serial, length_ms: song.length_ms, song: song.clone(), start_ms }),
+        .Pause { on } => {
+            d.paused = on
+            tune(mut d)
+        },
+        .Seek { ms } => {
+            d.told = .None
+            // A station is always heard as it comes.
+            if !(d.wanted is .Some(w) && w.song.place == .Radio) { seek(mut d, news, ms) }
+        },
+        .Server { server } => {
+            d.server = server.clone()
+            if server is .Some(s) { let _ = jobs.send(.Check { server: s.clone() }) }
+        },
+        .Volume { percent } => {
+            d.volume = std.num.min(percent, bloodlink.playback.LOUDEST)
+            tune(mut d)
+        },
+        .Stop => unload(mut d),
+        .Quit => return false,
+    }
+    true
+}
+
+/// Moves the song on, and tells when it is over.
+priv fn turn(mut d: Desk, news: std.sync.Channel<News>) needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match move std.mem.take(mut d.playing) {
+        .Some(p) => {
+            let done = try moved(mut p)
+            put(mut d, move p)
+            match done {
+                .Ok(.None) => {},
+                .Ok(.Some(e)) => {
+                    if e.cut is .Some(why) && can_go_on(d) { return leave(mut d, why, e.played_ms, false) }
+                    let serial = if d.wanted is .Some(w) { w.serial } else { 0 }
+                    unload(mut d)
+                    say(news, .Finished { serial, cut: e.cut.clone() })
+                },
+                .Err(e) => if can_go_on(d) {
+                    let at_ms = if d.playing is .Some(p) { bloodlink.playback.place(p) } else { 0 }
+                    leave(mut d, e.why, at_ms, true)
+                } else { fail_song(mut d, news, e.why) },
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Tells how the song stands when that changed.
+priv fn report(mut d: Desk, news: std.sync.Channel<News>) needs { speaker.Windows } {
+    let .Some(w) = d.wanted else { return }
+    let mood: bloodlink.playback.Mood = if d.paused { .Paused } else { .Loading }
+    let place = w.start_ms
+    let arrived: u64 = 0
+    if d.playing is .Some(p) {
+        mood = bloodlink.playback.mood(p)
+        place = bloodlink.playback.place(p)
+        arrived = bloodlink.playback.arrived(p)
+        if d.goal is .Some(to) {
+            mood = .Loading
+            place = to
+        }
+    }
+    let now = Told { serial: w.serial, mood, place: place / REPORT_MS, length_ms: w.length_ms, arrived: arrived / REPORT_MS }
+    if d.told == .Some(now) { return }
+    d.told = .Some(now)
+    say(news, .State { serial: w.serial, mood, place_ms: place, length_ms: w.length_ms, arrived_ms: arrived })
+}
+
+/// Serves until `.Quit` comes or `orders` is closed.
+priv fn serve(mut d: Desk, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>, jobs: std.sync.Channel<Job>, back: std.sync.Channel<Fetched>)
+    needs { speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        match orders.recv_timeout(if d.playing.is_some() { NAP_NS } else { IDLE_NS }) {
+            .Ok(o) => {
+                if !obey(mut d, news, jobs, o) { return }
+                // Several orders at once, such as from a slider, are carried out before more sound is made.
+                while orders.try_recv() is .Ok(more) { if !obey(mut d, news, jobs, more) { return } }
+            },
+            .Err(.Timeout) => {},
+            .Err(.Closed) => return,
+        }
+        while back.try_recv() is .Ok(f) { take(mut d, news, f) }
+        look_ahead(mut d, jobs)
+        begin_load(mut d, news)
+        give_up(mut d, news)
+        if d.goal is .Some(ms) { seek(mut d, news, ms) }
+        turn(mut d, news)
+        report(mut d, news)
+    }
+}
+
+/// Plays what `orders` asks for and tells about it in `news`.
+pub fn run(orders: std.sync.Channel<Order>, news: std.sync.Channel<News>, setup: Setup)
+    needs { http.Client, speaker.Windows, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let now = std.sync.Shared.new_mutex<Now>(Now { run: 0 })
+    let bench = bloodlink.finder.Bench { back: std.sync.Channel.unbounded<Fetched>(), now: std.sync.Shared.share(now), folder: setup.folder.clone() }
+    let d = Desk {
+        setup: setup.clone(), server: .None, now, run: 0, load: .None, hunt: .Unasked, broke: .None, leaves: [], wanted: .None, playing: .None,
+        volume: 100, paused: false, goal: .None, told: .None,
+    }
+    scope {
+        let finders: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..FINDERS { finders.push_linear(fork { bloodlink.finder.work(jobs, bench, news, setup) }) }
+        serve(mut d, orders, news, jobs, bench.back)
+        unload(mut d)
+        jobs.close()
+        finders.drain_with { move t => std.tasks.Task.cancel(move t) }
+    }
+    // Nobody writes any more, so every file can go.
+    while bench.back.try_recv() is .Ok(f) { if f is .Opened { path, .. } { d.leaves.push(Leaf { path: path.clone(), is_written: false }) } }
+    for l in d.leaves { std.sys.Fs.remove(l.path) ?? () }
+    let Desk { playing, now: mine, .. } = move d
+    std.sync.Shared.release_mutex(move mine)
+    match move playing {
+        .Some(p) => bloodlink.playback.close(move p),
+        .None => {},
+    }
+    let bloodlink.finder.Bench { back, now: theirs, .. } = move bench
+    std.sync.Shared.release_mutex(move theirs)
+    std.sync.Channel.release(move back)
+    std.sync.Channel.release(move jobs)
+}

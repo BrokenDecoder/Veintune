@@ -1,0 +1,245 @@
+/// Sound to Opus packets: 20 ms of 48 kHz stereo at a time, as music (RFC 6716, section 5.3).
+///
+/// Follows libopus 1.5.2 with a free bitrate. Left out: the speech half, the pitch filter ahead of the
+/// coder, the tone analysis, and trying more than one way to round.
+namespace opus.encoder
+
+/// Samples in each channel of a packet.
+pub const SIZE: u64 = 960
+const OVERLAP: u64 = 120
+const ROW: u64 = 1080
+const BANDS: u64 = 21
+const LM: u64 = 3
+const RATE: i64 = 48000
+const MAX_BYTES: u64 = 1275
+/// 20 ms of music in the full band, stereo, one frame.
+const HEAD: u8 = 0xFC
+const PREEMPHASIS: f32 = 0.85000610351
+const QUIET: f32 = -28.0
+/// Softer than one step of 24 bits.
+const SILENT: f32 = 0.0000000596
+const SPREAD: [u8; 4] = [25, 23, 2, 0]
+const TRIM: [u8; 11] = [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0]
+const SHARED_FROM: [i64; 21] = [1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 36, 44, 50, 56, 62, 67, 72, 79, 88, 106, 134]
+const SHARED_SLACK: [i64; 21] = [1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 8, 8]
+
+pub struct Encoder {
+    /// Bits in a second.
+    priv rate: i64
+    priv long: opus.mdct.Plan
+    priv short: opus.mdct.Plan
+    priv sound: Vec<f32>
+    priv emphasis: [f32; 2]
+    priv old: Vec<f32>
+    priv missed: Vec<f32>
+    priv job: opus.bands.Job
+    priv first: bool
+    priv average: f32
+    priv tonal: i64
+    priv spread: u64
+    priv intensity: u64
+    priv saving: f32
+    priv coded: u64
+    priv sudden_in_row: u64
+    priv work: Vec<f32>
+}
+
+/// `rate` is in bits in a second, 32,000 to 510,000.
+pub fn create(rate: i64) -> Encoder {
+    Encoder {
+        rate: std.num.clamp(rate, 32000, 510000), long: opus.mdct.plan(SIZE), short: opus.mdct.plan(120), sound: Vec.filled(2 * ROW, 0.0), emphasis: [0.0, 0.0],
+        old: Vec.filled(2 * BANDS, 0.0), missed: Vec.filled(2 * BANDS, 0.0), job: opus.bands.job(0), first: true, average: 0.0, tonal: 256,
+        spread: opus.pulses.SPREAD_NORMAL, intensity: 0, saving: 0.0, coded: 0, sudden_in_row: 0, work: Vec.filled(SIZE, 0.0),
+    }
+}
+
+/// Moves the last samples to the front and adds the new ones. Tells whether all of it is silent.
+priv fn take_in(mut e: Encoder, pcm: Vec<f32>) -> bool {
+    let most: f32 = 0.0
+    for ch in 0..2 {
+        let row = ch * ROW
+        for i in 0..OVERLAP {
+            e.sound[row + i] = e.sound[row + SIZE + i]
+            most = std.f32.max(most, std.f32.abs(e.sound[row + i]) / 32768.0)
+        }
+        let m = e.emphasis[ch]
+        for i in 0..SIZE {
+            let x = pcm[2 * i + ch]
+            most = std.f32.max(most, std.f32.abs(x))
+            let big = std.f32.clamp(x * 32768.0, -65536.0, 65536.0)
+            e.sound[row + OVERLAP + i] = big - m
+            m = PREEMPHASIS * big
+        }
+        e.emphasis[ch] = m
+    }
+    most <= SILENT
+}
+
+/// Frequencies of both channels.
+priv fn frequencies(mut e: Encoder, short: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(2 * SIZE, 0.0)
+    for ch in 0..2 {
+        if short {
+            for b in 0..8 { opus.mdct.to_freq(e.short, e.sound, ch * ROW + b * 120, mut out, ch * SIZE + b, 8, mut e.work) }
+        } else {
+            opus.mdct.to_freq(e.long, e.sound, ch * ROW, mut out, ch * SIZE, 1, mut e.work)
+        }
+    }
+    out
+}
+
+priv fn edge(band: u64) -> u64 { opus.celt_tables.BANDS[band] << LM }
+
+/// How strong each band is.
+priv fn strengths(freq: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(2 * BANDS)
+    for ch in 0..2 {
+        for i in 0..BANDS {
+            let sum: f32 = 0.000000000000000000000000001
+            for k in ch * SIZE + edge(i)..ch * SIZE + edge(i + 1) { sum += freq[k] * freq[k] }
+            out.push(std.f32.sqrt(sum))
+        }
+    }
+    out
+}
+
+priv fn loudness(strong: Vec<f32>, add: f32) -> Vec<f32> {
+    [std.f32.log2(strong[i]) - opus.celt_tables.MEANS[i % BANDS] + add for i in 0..2 * BANDS]
+}
+
+/// A frame as frequencies, and how loud its bands are.
+priv struct View { short: bool, freq: Vec<f32>, strong: Vec<f32>, loud: Vec<f32>, long: Vec<f32>, sudden: opus.weigh.Sudden }
+
+priv fn look(mut e: Encoder) -> View {
+    let s = opus.weigh.sudden(e.sound, ROW)
+    let whole = frequencies(mut e, false)
+    let strong = strengths(whole)
+    let loud = loudness(strong, 0.0)
+    let short = s.short
+    if !short && !opus.weigh.jumped(loud, e.old) { return View { short, freq: whole, strong, loud: loud.clone(), long: loud, sudden: s } }
+    let freq = frequencies(mut e, true)
+    let parts = strengths(freq)
+    let seen = if short { s } else { opus.weigh.Sudden { strength: 0.2, ..s } }
+    View { short: true, freq, loud: loudness(parts, 0.0), strong: parts, long: loudness(strong, 1.5), sudden: seen }
+}
+
+/// How much louder this frame is than those before it.
+priv fn swell(mut e: Encoder, v: View) -> f32 {
+    let off: f32 = if v.short { 1.5 } else { 0.0 }
+    let follow: f32 = -10.0
+    let sum: f32 = 0.0
+    for i in 0..BANDS {
+        follow = std.f32.max(follow - 1.0, std.f32.max(v.loud[i], v.loud[BANDS + i]) - off)
+        sum += follow
+    }
+    let over = std.f32.clamp(sum / 21.0 - e.average, -1.5, 3.0)
+    e.average += 0.02 * over
+    over
+}
+
+/// From which band on the channels share one shape. It moves only when the rate clearly calls for it.
+priv fn shared_from(rate: i64, before: u64) -> u64 {
+    let x = rate / 1000
+    let i: u64 = 0
+    while i < BANDS && x >= SHARED_FROM[i] { i += 1 }
+    if i > before && x < SHARED_FROM[before] + SHARED_SLACK[before] { return before }
+    if i < before && x > SHARED_FROM[before - 1] - SHARED_SLACK[before - 1] { return before }
+    i
+}
+
+/// How many eighths of a bit this frame should get.
+priv fn wanted(e: Encoder, base: i64, b: opus.weigh.Bands, strength: f32, swell: f32) -> i64 {
+    let coded = if e.coded > 0 { e.coded } else { BANDS }
+    let both = std.num.min(e.intensity, coded)
+    let bins = (edge(coded) + edge(both)).to_i64()
+    let free = edge(both).to_i64() - both.to_i64()
+    let most = 0.8 * opus.weigh.real(free) / opus.weigh.real(bins)
+    let saved = (std.f32.min(e.saving, 1.0) - 0.1) * opus.weigh.real(free << 3)
+    let out = base - std.f32.min(most * opus.weigh.real(base), saved).to_i64()
+    out += b.bits - 152
+    out += ((strength - 0.044) * opus.weigh.real(out)).to_i64()
+    let deep = (opus.weigh.real((2 * edge(BANDS - 2) << 3).to_i64()) * b.depth).to_i64()
+    out = std.num.min(out, std.num.max(deep, out >> 2))
+    if strength < 0.2 {
+        let amount = 0.0000031 * opus.weigh.real(std.num.clamp(96000 - e.rate, 0, 32000))
+        out += (swell * amount * opus.weigh.real(out)).to_i64()
+    }
+    std.num.min(2 * base, out)
+}
+
+/// Encodes `SIZE` samples of each channel, left and right in turn, between -1 and 1.
+pub fn encode(mut e: Encoder, pcm: Vec<f32>) -> Vec<u8> {
+    if take_in(mut e, pcm) {
+        for i in 0..2 * BANDS {
+            e.old[i] = QUIET
+            e.missed[i] = 0.0
+        }
+        e.first = false
+        return [HEAD, 0xFF, 0xFE]
+    }
+    let v = look(mut e)
+    let c = opus.range.writer(MAX_BYTES)
+    // Not silent, and no pitch filter.
+    opus.range.bit(mut c, false, 15)
+    opus.range.bit(mut c, false, 1)
+    opus.range.bit(mut c, v.short, 3)
+    write(mut e, mut c, v)
+    e.sudden_in_row = if v.short { e.sudden_in_row + 1 } else { 0 }
+    let out: Vec<u8> = [HEAD]
+    for b in opus.range.finish(mut c) { out.push(b) }
+    out
+}
+
+priv fn shapes(v: View) -> Vec<f32> {
+    let x: Vec<f32> = Vec.filled(2 * SIZE, 0.0)
+    for ch in 0..2 {
+        for i in 0..BANDS {
+            let g = 1.0 / (0.000000000000000000000000001 + v.strong[ch * BANDS + i])
+            for k in ch * SIZE + edge(i)..ch * SIZE + edge(i + 1) { x[k] = v.freq[k] * g }
+        }
+    }
+    x
+}
+
+priv fn write(mut e: Encoder, mut c: opus.range.Coder, v: View) {
+    let all = e.rate * SIZE.to_i64() * 8 / RATE
+    let bytes = all >> 6
+    let swell = swell(mut e, v)
+    let x = shapes(v)
+    let b = opus.weigh.bands(v.loud, v.long, bytes)
+    let (tf, other) = opus.weigh.changes(x, v.sudden, v.short, b.importance, bytes)
+    let g = opus.energy.Goal { want: v.loud.clone(), error: Vec.filled(2 * BANDS, 0.0) }
+    for i in 0..2 * BANDS { if std.f32.abs(g.want[i] - e.old[i]) < 2.0 { g.want[i] = g.want[i] - 0.25 * e.missed[i] } }
+    opus.energy.write_coarse(mut c, mut g, mut e.old, BANDS, e.first, 2, LM, bytes.to_u64())
+    e.first = false
+    let s = opus.celt_decoder.Span { start: 0, end: BANDS, channels: 2, lm: LM }
+    opus.celt_decoder.tf_changes(mut c, mut tf, s, v.short, other)
+    e.spread = if v.short { opus.pulses.SPREAD_NORMAL } else { opus.weigh.spread(x, b.weight, mut e.tonal, e.spread) }
+    opus.range.symbol(mut c, e.spread, SPREAD, 5)
+    let cap = opus.alloc.caps(LM, 2)
+    let extra = b.boosts.clone()
+    let whole = c.storage.to_i64() * 64
+    let boosted = whole - opus.celt_decoder.boosts(mut c, mut extra, s, cap)
+    let dual = opus.weigh.apart(x)
+    e.intensity = shared_from(e.rate, e.intensity)
+    let trim = opus.weigh.trim(x, v.loud, e.intensity, e.rate, v.sudden.strength, mut e.saving)
+    opus.range.symbol(mut c, trim, TRIM, 7)
+    let tell = opus.range.tell_fine(c)
+    let target = wanted(e, all - 800, b, v.sudden.strength, swell) + tell
+    let least = (tell + boosted + 63 >> 6) + 2
+    opus.range.shrink(mut c, std.num.clamp(target + 32 >> 6, least, MAX_BYTES.to_i64()).to_u64())
+    let bits = c.storage.to_i64() * 64 - opus.range.tell_fine(c) - 1
+    let guard: i64 = if v.short && bits >= 40 { 8 } else { 0 }
+    let ask = opus.alloc.Ask {
+        start: 0, end: BANDS, channels: 2, lm: LM, trim: trim.to_i64(), total: bits - guard, intensity: e.intensity, dual, coded_before: e.coded,
+    }
+    let plan = opus.alloc.plan(mut c, ask, extra, cap)
+    e.coded = if e.coded > 0 { std.num.min(e.coded + 1, std.num.max(e.coded - 1, plan.coded)) } else { plan.coded }
+    opus.energy.fine(mut c, mut e.old, mut g.error, plan.fine, 0, BANDS, 2)
+    e.job.loud = v.strong.clone()
+    let frame = opus.bands.Frame { start: 0, end: BANDS, channels: 2, lm: LM, short: v.short, spread: e.spread, total: c.storage.to_i64() * 64 - guard, tf }
+    opus.bands.all(mut c, mut e.job, mut x, SIZE, frame, plan)
+    if guard > 0 { opus.range.bits(mut c, if e.sudden_in_row < 2 { 1 } else { 0 }, 1) }
+    opus.energy.last(mut c, mut e.old, mut g.error, plan, 0, BANDS, 2, c.storage.to_i64() * 8 - opus.range.tell(c))
+    e.missed = [std.f32.clamp(d, -0.5, 0.5) for d in g.error]
+}

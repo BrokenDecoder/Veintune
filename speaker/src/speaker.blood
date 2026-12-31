@@ -1,0 +1,224 @@
+/// Playing Opus packets on this computer, with the decoder and the sound output that Windows brings.
+namespace speaker
+
+/// Samples in a second, for each of the two channels.
+pub const RATE: u64 = 48_000
+const CHANNELS: u64 = 2
+/// The longest Opus packet, 120 ms, for both channels, and room for one more that waited.
+const ROOM: u64 = 23_040
+/// 20 ms of both channels.
+const PIECE: u64 = 1920
+
+/// The C side's decoder and output; each belongs to the thread that opened it.
+@repr(transparent)
+@derive(Copy)
+pub struct DecoderHandle { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct OutputHandle { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct FileHandle { priv raw: u64 }
+
+/// For the stand-in only.
+fn decoder_handle(raw: u64) -> DecoderHandle { DecoderHandle { raw } }
+fn output_handle(raw: u64) -> OutputHandle { OutputHandle { raw } }
+fn file_handle(raw: u64) -> FileHandle { FileHandle { raw } }
+
+/// Shareable: the C side keeps everything in its handles and nothing in globals, and each handle stays with
+/// the thread that opened it.
+pub shareable extern service Native {
+    fn decoder_open() -> Option<DecoderHandle> = "bl_decoder_open"
+    fn decoder_close(d: DecoderHandle) = "bl_decoder_close"
+    fn decoder_flush(d: DecoderHandle) = "bl_decoder_flush"
+    fn decode(d: DecoderHandle, packet: [u8], mut out: [f32]) -> i64 = "bl_decode"
+    fn output_open() -> Option<OutputHandle> = "bl_output_open"
+    fn output_waiting(o: OutputHandle) -> i64 = "bl_output_waiting"
+    fn output_write(o: OutputHandle, pcm: [f32]) -> i32 = "bl_output_write"
+    fn output_pause(o: OutputHandle, on: i32) = "bl_output_pause"
+    fn output_clear(o: OutputHandle) = "bl_output_clear"
+    fn output_close(o: OutputHandle) = "bl_output_close"
+    fn file_open(path: [u8]) -> Option<FileHandle> = "bl_file_open"
+    fn file_open_growing(path: [u8], total: i64, kind: i32) -> Option<FileHandle> = "bl_file_open_growing"
+    fn file_ready(f: FileHandle, margin: i64) -> i32 = "bl_file_ready"
+    fn file_arrived(f: FileHandle) -> i64 = "bl_file_arrived"
+    fn file_over(f: FileHandle) = "bl_file_over"
+    fn file_length(f: FileHandle) -> i64 = "bl_file_length"
+    fn file_seek(f: FileHandle, ms: i64) -> i32 = "bl_file_seek"
+    fn file_read(f: FileHandle, mut out: [f32]) -> i64 = "bl_file_read"
+    fn file_close(f: FileHandle) = "bl_file_close"
+    fn key() -> i32 = "bl_key"
+}
+
+/// Windows' part of the work, which tests replace.
+pub service Windows {
+    fn decoder_open() -> Option<DecoderHandle>
+    fn decoder_close(d: DecoderHandle)
+    fn decoder_flush(d: DecoderHandle)
+    fn decode(d: DecoderHandle, packet: [u8], mut out: [f32]) -> i64
+    fn output_open() -> Option<OutputHandle>
+    fn output_waiting(o: OutputHandle) -> i64
+    fn output_write(o: OutputHandle, pcm: [f32]) -> i32
+    fn output_pause(o: OutputHandle, on: i32)
+    fn output_clear(o: OutputHandle)
+    fn output_close(o: OutputHandle)
+    fn file_open(path: [u8]) -> Option<FileHandle>
+    fn file_open_growing(path: [u8], total: i64, kind: i32) -> Option<FileHandle>
+    fn file_ready(f: FileHandle, margin: i64) -> i32
+    fn file_arrived(f: FileHandle) -> i64
+    fn file_over(f: FileHandle)
+    fn file_length(f: FileHandle) -> i64
+    fn file_seek(f: FileHandle, ms: i64) -> i32
+    fn file_read(f: FileHandle, mut out: [f32]) -> i64
+    fn file_close(f: FileHandle)
+    fn key() -> i32
+}
+
+pub layer Windows.Live: Windows needs { Native } {
+    fn decoder_open() -> Option<DecoderHandle> { Native.decoder_open() }
+    fn decoder_close(d: DecoderHandle) { Native.decoder_close(d) }
+    fn decoder_flush(d: DecoderHandle) { Native.decoder_flush(d) }
+    fn decode(d: DecoderHandle, packet: [u8], mut out: [f32]) -> i64 { Native.decode(d, packet, mut out) }
+    fn output_open() -> Option<OutputHandle> { Native.output_open() }
+    fn output_waiting(o: OutputHandle) -> i64 { Native.output_waiting(o) }
+    fn output_write(o: OutputHandle, pcm: [f32]) -> i32 { Native.output_write(o, pcm) }
+    fn output_pause(o: OutputHandle, on: i32) { Native.output_pause(o, on) }
+    fn output_clear(o: OutputHandle) { Native.output_clear(o) }
+    fn output_close(o: OutputHandle) { Native.output_close(o) }
+    fn file_open(path: [u8]) -> Option<FileHandle> { Native.file_open(path) }
+    fn file_open_growing(path: [u8], total: i64, kind: i32) -> Option<FileHandle> { Native.file_open_growing(path, total, kind) }
+    fn file_ready(f: FileHandle, margin: i64) -> i32 { Native.file_ready(f, margin) }
+    fn file_arrived(f: FileHandle) -> i64 { Native.file_arrived(f) }
+    fn file_over(f: FileHandle) { Native.file_over(f) }
+    fn file_length(f: FileHandle) -> i64 { Native.file_length(f) }
+    fn file_seek(f: FileHandle, ms: i64) -> i32 { Native.file_seek(f, ms) }
+    fn file_read(f: FileHandle, mut out: [f32]) -> i64 { Native.file_read(f, mut out) }
+    fn file_close(f: FileHandle) { Native.file_close(f) }
+    fn key() -> i32 { Native.key() }
+}
+
+pub struct Trouble { pub why: str }
+
+priv fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+/// Turns packets into sound samples.
+pub linear struct Decoder { priv handle: DecoderHandle }
+
+pub fn decoder() -> Decoder needs { Windows } fails { Trouble } {
+    let .Some(handle) = Windows.decoder_open() else { fail trouble("Windows has no Opus decoder") }
+    Decoder { handle }
+}
+
+/// Decodes one packet to samples between -1 and 1, left and right in turn.
+pub fn decode(d: Decoder, packet: [u8]) -> Vec<f32> needs { Windows } fails { Trouble } {
+    let out: Vec<f32> = Vec.filled(ROOM, 0.0)
+    let n = Windows.decode(d.handle, packet, mut out)
+    if n < 0 { fail trouble("Windows cannot decode a packet") }
+    out.slice(0, n.to_u64())
+}
+
+/// Forgets what came before, for a jump to another place.
+pub fn restart(d: Decoder) needs { Windows } { Windows.decoder_flush(d.handle) }
+
+pub fn close_decoder(move d: Decoder) needs { Windows } {
+    let Decoder { handle } = move d
+    Windows.decoder_close(handle)
+}
+
+/// The default sound output.
+pub linear struct Output { priv handle: OutputHandle }
+
+pub fn output() -> Output needs { Windows } fails { Trouble } {
+    let .Some(handle) = Windows.output_open() else { fail trouble("Windows has nothing to play sound on") }
+    Output { handle }
+}
+
+/// How much of what was written has not been heard yet, in milliseconds.
+pub fn waiting_ms(o: Output) -> u64 needs { Windows } { Windows.output_waiting(o.handle).to_u64() * 1000 / RATE }
+
+/// Queues samples; `false` when there is no room yet.
+pub fn write(o: Output, pcm: [f32]) -> bool needs { Windows } fails { Trouble } {
+    let r = Windows.output_write(o.handle, pcm)
+    if r < 0 { fail trouble("Windows takes no more sound") }
+    r > 0
+}
+
+pub fn pause(o: Output, on: bool) needs { Windows } { Windows.output_pause(o.handle, if on { 1 } else { 0 }) }
+
+/// Drops what has not been heard yet.
+pub fn clear(o: Output) needs { Windows } { Windows.output_clear(o.handle) }
+
+pub fn close_output(move o: Output) needs { Windows } {
+    let Output { handle } = move o
+    Windows.output_close(handle)
+}
+
+/// A music file that Windows decodes.
+pub linear struct File { priv handle: FileHandle }
+
+/// Opens an MP3, AAC, FLAC, ALAC, WAV or WMA file.
+pub fn open_file(path: str) -> File needs { Windows } fails { Trouble } {
+    let .Some(handle) = Windows.file_open(std.bytes.of_str(path)) else { fail trouble("Windows cannot play this kind of file") }
+    File { handle }
+}
+
+/// Kinds of files that can be played while they arrive.
+@derive(Copy, Eq)
+pub enum Kind { Mp3, Flac }
+
+/// Opens a file that is still being written. `total` is its size in the end, 0 when it has none. Its start has
+/// to be there; ask `is_ready` before each read, which otherwise waits.
+pub fn open_growing(path: str, total: u64, kind: Kind) -> File needs { Windows } fails { Trouble } {
+    let k: i32 = match kind { .Mp3 => 0, .Flac => 1 }
+    let .Some(handle) = Windows.file_open_growing(std.bytes.of_str(path), total.to_i64(), k) else { fail trouble("Windows cannot play this kind of file") }
+    File { handle }
+}
+
+/// Whether the next `margin` bytes of a growing file are there, or all there will be.
+pub fn is_ready(f: File, margin: u64) -> bool needs { Windows } { Windows.file_ready(f.handle, margin.to_i64()) != 0 }
+
+/// Bytes of a growing file that are there.
+pub fn arrived(f: File) -> u64 needs { Windows } { std.num.max(Windows.file_arrived(f.handle), 0).to_u64() }
+
+/// Nothing more will be written to a growing file.
+pub fn over(f: File) needs { Windows } { Windows.file_over(f.handle) }
+
+/// How long the file says it plays, in milliseconds.
+pub fn file_length(f: File) -> u64 needs { Windows } { std.num.max(Windows.file_length(f.handle), 0).to_u64() }
+
+/// The next samples, at most 20 ms; none at the end.
+pub fn read_file(f: File) -> Vec<f32> needs { Windows } fails { Trouble } {
+    let out: Vec<f32> = Vec.filled(PIECE, 0.0)
+    let n = Windows.file_read(f.handle, mut out)
+    if n < 0 { fail trouble("Windows cannot read on in the file") }
+    out.slice(0, n.to_u64())
+}
+
+pub fn seek_file(f: File, ms: u64) needs { Windows } fails { Trouble } {
+    if Windows.file_seek(f.handle, ms.to_i64()) != 0 { fail trouble("Windows cannot jump in this file") }
+}
+
+pub fn close_file(move f: File) needs { Windows } {
+    let File { handle } = move f
+    Windows.file_close(handle)
+}
+
+@derive(Copy)
+pub enum Key { Space, Left, Right, Up, Down, Quit, Other }
+
+/// A key pressed in the console since the last call.
+pub fn key() -> Option<Key> needs { Windows } {
+    match Windows.key() {
+        0 => .None,
+        32 => .Some(.Space),
+        // Escape, Ctrl+C and q.
+        27 | 3 | 113 | 81 => .Some(.Quit),
+        328 => .Some(.Up),
+        336 => .Some(.Down),
+        331 => .Some(.Left),
+        333 => .Some(.Right),
+        _ => .Some(.Other),
+    }
+}

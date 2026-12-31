@@ -1,0 +1,7 @@
+/// The player: `bloodlink.engine` runs it inside another program, and `bloodlink-cli` on a console.
+namespace bloodlink
+
+/// Answers as the YouTube tool; `args` without the word `youtube`.
+pub fn youtube_tool(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()) } { youtube.tool.run(args) }
+}

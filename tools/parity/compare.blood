@@ -1,0 +1,31 @@
+namespace spotdl
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let root = std.json.Value.parse(std.sys.Fs.read_text(std.os.args()[0])?)?
+        let bad: u64 = 0
+        let badf: u64 = 0
+        for i in 0..root.len() {
+            let c = root.at(i)?
+            let s = Song.from_value(c.get("song")?)?
+            let r = c.get("result")?
+            let res = Result { source: text_field(r, "source") ?? "", url: "u", verified: bool_field(r, "verified") ?? false, name: text_field(r, "name") ?? "",
+                duration: r.get("duration")?.as_f64() ?? 0.0, author: text_field(r, "author") ?? "", result_id: "x", isrc_search: bool_field(r, "isrc") ?? false,
+                artists: list_field(r, "artists") ?? [], explicit: bool_field(r, "explicit"), album: text_field(r, "album") }
+            let want = c.get("score")?.as_f64() ?? -1.0
+            let got = spotdl.matching.score(s, res, spotdl.names.song_title(s.name, s.artists)) ?? -1.0
+            if std.f64.abs(want - got) > 0.000001 {
+                bad += 1
+                if bad < 6 { std.sys.Stdio.write_out("SCORE $i want $want got $got | ${s.name} | ${std.text.join(s.artists, ";")} | ${res.name} | ${std.text.join(res.artists, ";")}\n")? }
+            }
+            let plan = spotdl.file_name.Plan { template: text_field(c, "template") ?? "", ext: "mp3", short: bool_field(c, "short") ?? false, limit: (int_field(c, "limit") ?? 255).to_u64() }
+            let made = (try spotdl.file_name.create(s, plan)).ok() ?? "-"
+            let file = text_field(c, "file") ?? "-"
+            if made != file {
+                badf += 1
+                if badf < 9 { std.sys.Stdio.write_out("FILE $i want $file got $made | ${plan.template} ${plan.limit} ${plan.short}\n")? }
+            }
+        }
+        std.sys.Stdio.write_out("cases ${root.len()} score mismatches $bad file mismatches $badf\n")?
+        0
+    } catch { _ => 9 }
+}

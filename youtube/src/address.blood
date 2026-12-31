@@ -1,0 +1,78 @@
+/// What a YouTube address leads to. Ported from youtube-source's YoutubeAudioSourceManager (MIT).
+namespace youtube.address
+
+pub enum Target { Search { words: str, count: u64 }, Video { id: str }, Playlist { id: str }, Mix { id: str, video: str }, Unknown }
+
+const ID_LENGTH: u64 = 11
+const MAX_LIST: u64 = 200
+const MAX_RESULTS: u64 = 50
+
+/// What follows `prefix`, when `s` starts with it.
+fn after(s: str, prefix: str) -> Option<str> { if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()].clone()) } else { .None } }
+
+priv fn is_word(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 { return false }
+    }
+    !s.is_empty()
+}
+
+pub fn is_id(s: str) -> bool { s.len() == ID_LENGTH && is_word(s) }
+
+/// The value of a query parameter.
+priv fn parameter(query: str, name: str) -> Option<str> {
+    for pair in query.split("&") {
+        if after(pair, "$name=") is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Lists of the signed-in user, which nobody else can load.
+priv fn is_private(list: str) -> bool { list.starts_with("LL") || list.starts_with("WL") || list.starts_with("LM") }
+
+priv fn of_id(raw: str, list: Option<str>) -> Target {
+    let id = if raw.len() > ID_LENGTH && raw.is_char_boundary(ID_LENGTH) { raw[0..ID_LENGTH].clone() } else { raw.clone() }
+    if !is_id(id) { return .Unknown }
+    if list is .Some(l) && is_word(l) && l.len() <= MAX_LIST && !is_private(l) {
+        return if l.starts_with("RD") { .Mix { id: l.clone(), video: id } } else { .Playlist { id: l.clone() } }
+    }
+    .Video { id }
+}
+
+priv fn search(s: str) -> Target {
+    let .Some(rest) = after(s, "ytsearch") else { return .Unknown }
+    let colon = rest.find(":") catch { std.NotFound { .. } => return .Unknown }
+    let count = std.num.parse_u64(rest[0..colon]) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+    let words = rest[colon + 1..rest.len()].trim()
+    if words.is_empty() { return .Unknown }
+    .Search { words, count: std.num.clamp(count, 1, MAX_RESULTS) }
+}
+
+/// Reads an address, a video id, or `ytsearchN:words`.
+pub fn read(s: str) -> Target {
+    if s.starts_with("ytsearch") { return search(s) }
+    if is_id(s) { return .Video { id: s.clone() } }
+    let bare = after(s, "https://") ?? (after(s, "http://") ?? s)
+    let slash = bare.find("/") catch { std.NotFound { .. } => return .Unknown }
+    let host = bare[0..slash].clone()
+    let end = bare.find("#") catch { std.NotFound { .. } => bare.len() }
+    if end <= slash { return .Unknown }
+    let rest = bare[slash + 1..end].clone()
+    let mark = rest.find("?") catch { std.NotFound { .. } => rest.len() }
+    let path = rest[0..mark].clone()
+    let query = if mark < rest.len() { rest[mark + 1..rest.len()].clone() } else { "" }
+    let list = parameter(query, "list")
+    if host == "youtu.be" || host == "www.youtu.be" { return of_id(path, list) }
+    let known = match host { "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => true, _ => false }
+    if !known { return .Unknown }
+    for prefix in ["live/", "embed/", "shorts/"] {
+        if after(path, prefix) is .Some(id) { return of_id(id, .None) }
+    }
+    if path == "watch" { return of_id(parameter(query, "v") ?? "", list) }
+    if path != "playlist" { return .Unknown }
+    let .Some(l) = list else { return .Unknown }
+    if !is_word(l) || l.len() > MAX_LIST || is_private(l) { return .Unknown }
+    if l.starts_with("RD") { return of_id(l[2..l.len()].clone(), .Some(l.clone())) }
+    .Playlist { id: l }
+}

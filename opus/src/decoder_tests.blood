@@ -1,0 +1,109 @@
+/// Packets that Edge's Opus library made, and what it decoded them to (see tools/opus).
+namespace opus.decoder_tests
+
+/// Decodes `packets` and looks at the last eight samples, which depend on all that came before.
+priv fn ends_with(packets: Vec<str>, want: Vec<i64>) -> bool fails { std.Malformed, opus.packet.Broken } {
+    let d = opus.decoder.create()
+    let last: Vec<f32> = []
+    for p in packets {
+        let bytes = std.enc.hex_decode_vec(p)?
+        last = opus.decoder.decode(mut d, bytes)?
+    }
+    let from = last.len() - want.len()
+    for i in 0..want.len() {
+        if std.f32.abs(last[from + i] * 32768.0 - want[i].to_f64().to_f32()) > 1.6 { return false }
+    }
+    true
+}
+
+test "narrow_speech_decodes_as_in_edge" {
+    let packets: Vec<str> = [
+        "08836ebb357e04ae46d6cb7959e3bf1c10",
+        "0885493232189958a807055a31242951ea",
+        "08b975308b19bae2ab318686a5cb1cafbcb6332d5940",
+        "08b889ec5b4cf3beaed9756d5f9d8088917b8b06",
+    ]
+    assert ends_with(packets, [5719, 5719, 5350, 5350, 5103, 5103, 4978, 4978])?
+}
+
+test "wide_speech_decodes_as_in_edge" {
+    let packets: Vec<str> = [
+        "4883f9cb7ad9dd36810b27269051eb8699d49e85774e60",
+        "48851c9973f8fde62fe000cca99564300e65ff4a4780",
+        "48b7a280c207968d8f176db18b0f5c3e1ea3e8d287822d746d3a3ab82b",
+        "48b5acdb311d5e98b47112c42d0102c70594a1e913ef09af57ebb7c0b1",
+    ]
+    assert ends_with(packets, [5775, 5775, 5668, 5668, 5536, 5536, 5386, 5386])?
+}
+
+test "long_speech_frames_decodes_as_in_edge" {
+    let packets: Vec<str> = [
+        "10c1b75d9abf025f6aa970ec79a9ad3d3ffe5290aa2f197312eb089ce83d2a7d80",
+        "10dc46f8462ece84ab2486b300020aca76bbafbcb51185340e392bb92d0f8989f680fd4897bb2f4aad0340",
+    ]
+    assert ends_with(packets, [5768, 5768, 5361, 5361, 5115, 5115, 5025, 5025])?
+}
+
+test "speech_with_music_on_top_decodes_as_in_edge" {
+    let packets: Vec<str> = [
+        "7c8999e6fa4ffd9ace20673cffda87b38958494bc053ba27fbc6b09ceb2bc127a834f2c3be2457e02a77e2067168fb075c71e075332a519d56108b982dec69223d2f995971077f0a6a9d92b3b69e54842ff662c7c51592a7a0947c6c89e79db4bf4ec03f4479eb32ee63556dc02527",
+        "7ca97fed9f935aee9a04c6ed7419748cc87cb8deb0ecdc770370f9861ca1fa55bbee1910cec9a9a02b4b4e80ceb1e616afa6110b8b098213e3eee975f1e5ce10e605cd67c865d8539503d14d80201070a36dd9b0715044e3a66ce9e04d69b59eeaab28c2810e88a50207be6e76c51b2e83",
+        "7ca96acfdba47bc3f5b0326cfed08b1423acf3254fc76440185ae0d8f5409334d4aa88a82edfbcf7a9d944ea9797bf80dd3272488e50f359c54bbfad8c1584d9c65a7ee31e710eb58fb6b5887ca84fc35055bf16f43b5613cb992373e32da99c588caf68d20f864ab071cddb7432fbacf96830de7ec2921200",
+        "7ca96aa340265b48f7616eaabcd375e3607b81e993c5dd768b7a294e3a61015fa57cd2779ffb4376879e01995f7a13cfeddac9f4bee524dfedff13b44a1ce750d821a9b96ba2d0a47ec70268d4663b9590b4b4678e2d2ee14f727ea7113b661c087059e7f86369726a61aa447bc7de1efd71002f5610",
+    ]
+    assert ends_with(packets, [6864, 4879, 6781, 4693, 6635, 4624, 6341, 3634])?
+}
+
+test "music_decodes_as_in_edge" {
+    let packets: Vec<str> = [
+        "fc7f06c11af190cb636b5a6155726ad143856882795935358f9435a47bc94aa6291ee5bff585e9b22745fdb88bf6b60f7b7eabe3500ef2e8d5df514351c77b3cec5e0081eb71fc8e2ddb0208182053073b575fd94adb9dcd9b466b1be97e7f7caae2ead1ae131e0ee3285297e5a3f04d",
+        "fcdafcd1401011804aedae54f5ae080ea393f8ab29e9e194dd86311688bc687086d10bc7ba52a39f64a9e29d2c1bba852eb8ba608d0a639d53c3b4fba455fb4e966e9db46a452c6e677f88194076c495bae691051b5235c21bf6342242ac5eb2aefd82db1234b8b83922646435e4b926fcbca6bf90c8b28c335ddf1a2856ecb8",
+        "fcd7d05ac49a91f5fbb656a26a069ae4ea3c80ccbce2660d9cb5775b7d7371be39052ad23f00db59621e32376b138f4fcd8166b41f49c32a6b8dbe5be7781281d655930e2e9179129ceb80463236fb74a79eb1",
+        "fcd830c89b54468dc1c9a967a2364cdb54f632c0da16c1df2d407f85db5fa33e4475bc3f123947473e8ec28e0dfd4151a9ef917fbb25c3e379ca8863533f09462923aff599156d4b7317e299215ab0c6b1",
+    ]
+    assert ends_with(packets, [6487, -4121, 6332, -2540, 6351, -1600, 5971, -1857])?
+}
+
+test "short_music_frames_decodes_as_in_edge" {
+    let packets: Vec<str> = [
+        "ec7ef92255ac7257cc2d71263083626f5cac2db971a3ec50f1d64c211ee9e7ec95cab4f38646825551582276d8166add9c2fa10dc86c690afc4eeed634627d8abadccf8b7f59997278f5a1a8f41fe75aa7935e04eb2813085592",
+        "ec0974d2920fabad7e1351c8d8b8bcfb82f369fffbec97278d1238d103ba4902ef0a9c10c5f4ce139382245e8876b92361f13701a4e3cacef8ba5e301fe52ce6",
+        "ecdbf1b9f6f8ffb7d1441464c7ba5894fad4bf776462b9b130ddce0c64556a84038edb89578c031c4795cc505a00532a1e0460e1313f784752376e1e776b730c513cb1",
+        "ecdae1e11d2a8488453fae2f62dae608f0586c23c13b1b04fc51eeb6b0a099ab593084da46c53d42773d5de8f960d7ff12be1f47b1dd69416147874092f374b1",
+        "ecd884b3104f3d48581770353de47880111780179e5c1a30ddd6bab28d62ebce0aa260acb09fed0c4a5a311d5982ff7d1f8038a353e9086e609c3389e5d7b4b1",
+    ]
+    assert ends_with(packets, [-12831, 8618, -10533, 5156, -4980, 3602, -5926, 3016])?
+}
+
+test "damaged_packets_are_refused" {
+    // Nothing at all; an odd size for two equal frames; a length past the end; no frames; padding past the end; over 120 ms.
+    let bad: Vec<Vec<u8>> = [[], [0xFD, 1], [0xFE, 200, 1], [0xFF, 0], [0xFF, 0x41, 9], [0xFF, 7, 0, 0, 0, 0, 0, 0, 0]]
+    for p in bad { assert (try opus.packet.parse(p)).is_err() }
+}
+
+test "frames_are_found_in_every_layout" {
+    assert opus.packet.parse([0xFC, 1, 2])?.frames == [[1u8, 2]]
+    assert opus.packet.parse([0xFD, 1, 2])?.frames == [[1u8], [2]]
+    assert opus.packet.parse([0xFE, 1, 7, 8, 9])?.frames == [[7u8], [8, 9]]
+    // Three frames of different lengths, then one byte of padding.
+    assert opus.packet.parse([0xFF, 0xC3, 1, 1, 0, 5, 6, 0])?.frames == [[5u8], [], [6]]
+}
+
+test "any_bytes_decode_without_a_crash" {
+    let seed: u64 = 1
+    let d = opus.decoder.create()
+    let decoded: u64 = 0
+    for round in 0..400 {
+        let p: Vec<u8> = []
+        for _ in 0..round % 90 + 1 {
+            seed = opus.bands.random(seed)
+            p.push((seed >> 24).to_u8())
+        }
+        let made = try opus.decoder.decode(mut d, p)
+        if made is .Ok(pcm) {
+            assert pcm.len() % 240 == 0
+            decoded += 1
+        }
+    }
+    assert decoded > 100
+}

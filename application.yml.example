@@ -1,0 +1,14 @@
+server:
+  port: 2333
+  address: 0.0.0.0
+lavalink:
+  server:
+    password: "youshallnotpass" # change this
+    playerUpdateInterval: 5 # seconds
+    sources:
+      youtube: true
+      local: false # true lets clients play any Opus file this program can read
+    # YouTube is asked by this program itself. To use yt-dlp instead, say how it is started:
+    # ytDlp: ["yt-dlp", "--js-runtimes", "node"]
+    filters: # accepted unless set to false; timescale has no effect
+      karaoke: true

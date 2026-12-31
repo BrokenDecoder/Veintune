@@ -1,0 +1,112 @@
+/// Music from places that offer whole songs: Audius, the Internet Archive, Wikimedia Commons, radio stations
+/// and the listener's own server.
+namespace music
+
+/// A song that can be fetched. `length_ms` is 0 when it is not known, `bytes` when the size is not.
+/// `cover` is the address of its picture, empty when there is none. `kind` is the ending such a file has, like
+/// `mp3`, and `part` what its source calls the song, where `url` alone does not tell.
+pub struct Song { title: str, author: str, length_ms: u64, url: str, bytes: u64 = 0, cover: str = "", kind: str = "", part: str = "" }
+
+/// Why something cannot be had.
+pub struct Trouble { why: str }
+
+fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+/// Names the program and nothing about who uses it.
+const AGENT: str = "bloodlink/0.1 (music player)"
+const MAX_ANSWER: u64 = 16_777_216
+/// The largest picture that is fetched.
+const MAX_PICTURE: u64 = 4_194_304
+const TOO_MANY: u16 = 429
+
+/// How often an answer may point somewhere else.
+const MOST_HOPS: u64 = 5
+
+/// `req` with one more header.
+fn with(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Trouble } {
+    (move req).with_header(name, value) catch { _ => fail trouble("a header is invalid") }
+}
+
+fn request(url: str) -> http.ClientRequest fails { Trouble } { with(http.ClientRequest.get(url), "User-Agent", AGENT)? }
+
+/// Says what went wrong, and never the address: that of the listener's own server holds a secret.
+fn said(e: http.ClientError, whose: str) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Insecure => "$whose offers only an unprotected connection"
+            .PrivateAddress { .. } => "$whose points into a private network"
+            .Dns { .. } => "$whose cannot be found; check the address and your connection"
+            .Connect { .. } => "$whose does not answer"
+            .Timeout { .. } => "$whose takes too long to answer"
+            .Tls { .. } => "$whose has no valid certificate"
+            _ => "the connection to $whose broke"
+        }
+        .Response { .. } => "the answer of $whose cannot be read"
+    }
+}
+
+priv fn send(url: str, most: u64, whose: str) -> http.ClientResponse needs { http.Client } fails { Trouble } {
+    let req = request(url)?.with_max_response_bytes(most)
+    http.Client.execute(req) catch { e => fail trouble(said(e, whose)) }
+}
+
+/// Where a redirect leads. The client itself refuses addresses that are not https or not public.
+fn onward(url: str, headers: http.ClientHeaders, whose: str) -> str fails { Trouble } {
+    let .Some(to) = headers.get("Location") else { fail trouble("$whose points nowhere") }
+    let next = std.url.resolve(url, to) catch { std.Malformed { .. } => fail trouble("$whose points to a broken address") }
+    next.text.clone()
+}
+
+priv fn get(url: str, most: u64, whose: str) -> Vec<u8> needs { http.Client } fails { Trouble } {
+    let at = url.clone()
+    for _ in 0..MOST_HOPS {
+        let answer = send(at, most, whose)?
+        match answer.status {
+            200 => return answer.body.clone(),
+            301 | 302 | 303 | 307 | 308 => at = onward(at, answer.headers, whose)?,
+            TOO_MANY => fail trouble("$whose is asked too often now; try again later"),
+            other => fail trouble("$whose answered $other"),
+        }
+    }
+    fail trouble("$whose points on and on")
+}
+
+/// Asks for JSON.
+fn ask(url: str, whose: str) -> std.json.Value needs { http.Client } fails { Trouble } {
+    let body = get(url, MAX_ANSWER, whose)?
+    std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail trouble("the answer of $whose is not JSON") }
+}
+
+/// A picture, such as the cover of a song.
+pub fn picture(url: str) -> Vec<u8> needs { http.Client } fails { Trouble } { get(url, MAX_PICTURE, "the server of a cover")? }
+
+/// `text` as a part of an address.
+fn escaped(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// The text under `key`, or the first one when there are several; empty when there is none.
+fn word(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    if x.is_array() { return if x.at_view(0) is .Some(first) { first.as_str() ?? "" } else { "" } }
+    x.as_str() ?? ""
+}
+
+/// Whether `key` holds `true`.
+fn is_on(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(x) && x is .Bool { value } && value }
+
+/// The seconds under `key` in milliseconds, 0 when they are missing.
+fn seconds(v: std.json.Value, key: str) -> u64 {
+    let n = if v.get_view(key) is .Some(d) { d.as_f64() ?? 0.0 } else { 0.0 }
+    if n > 0.0 && n < 1000000.0 { (n * 1000.0).to_u64() } else { 0 }
+}
+
+/// A number written as text, 0 when it is none.
+fn count(text: str) -> u64 { text.parse_u64() catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+
+fn among(list: [str], word: str) -> bool {
+    for w in list { if w == word { return true } }
+    false
+}

@@ -1,0 +1,167 @@
+/// The sound effects of Lavalink's filters, on stereo samples at 48 kHz. Ported from lavadsp
+/// (https://github.com/lavalink-devs/lavadsp, commit 8a1cc76, Apache-2.0).
+namespace sound.effects
+
+const RATE: f64 = 48_000.0
+const TURN: f64 = 6.283185307179586
+
+priv fn limited(x: f32) -> f32 { std.f32.max(-1.0, std.f32.min(1.0, x)) }
+
+/// The volume filter, where 1 changes nothing. Its curve is that of the player's volume.
+pub fn volume(mut pcm: Vec<f32>, by: f32) {
+    let away = 1.0 - by.to_f64()
+    if std.f64.abs(away) < 0.02 { return }
+    let curve: f32 = 0.79
+    let factor: f32 = if by <= 1.5 { (std.f64.tan((by * curve).to_f64()) * 10000.0).to_f32() } else { 24612.0 * (by * 100.0) / 150.0 }
+    for i in 0..pcm.len() { pcm[i] = limited(pcm[i] * factor / 10000.0) }
+}
+
+@derive(Copy)
+pub struct Mix { left_to_left: f32 = 1.0, left_to_right: f32 = 0.0, right_to_left: f32 = 0.0, right_to_right: f32 = 1.0 }
+
+/// Mixes the two channels.
+pub fn mix(mut pcm: Vec<f32>, m: Mix) {
+    for i in 0..pcm.len() / 2 {
+        let l = pcm[2 * i]
+        let r = pcm[2 * i + 1]
+        pcm[2 * i] = limited(m.left_to_left * l + m.right_to_left * r)
+        pcm[2 * i + 1] = limited(m.left_to_right * l + m.right_to_right * r)
+    }
+}
+
+@derive(Copy)
+pub struct Distortion {
+    sin_offset: f32 = 0.0, sin_scale: f32 = 1.0, cos_offset: f32 = 0.0, cos_scale: f32 = 1.0,
+    tan_offset: f32 = 0.0, tan_scale: f32 = 1.0, offset: f32 = 0.0, scale: f32 = 1.0,
+}
+
+/// Bends every sample.
+pub fn distort(mut pcm: Vec<f32>, d: Distortion) {
+    for i in 0..pcm.len() {
+        let x = pcm[i]
+        let s = d.sin_offset + std.f64.sin((x * d.sin_scale).to_f64()).to_f32()
+        let c = d.cos_offset + std.f64.cos((x * d.cos_scale).to_f64()).to_f32()
+        let t = d.tan_offset + std.f64.tan((x * d.tan_scale).to_f64()).to_f32()
+        pcm[i] = limited(d.offset + d.scale * s * c * t)
+    }
+}
+
+/// Takes the sharpness out of the sound.
+pub struct LowPass { priv smoothing: f32, priv held: Option<(f32, f32)> }
+
+pub fn low_pass(smoothing: f32) -> LowPass { LowPass { smoothing, held: .None } }
+
+pub fn smooth(mut p: LowPass, mut pcm: Vec<f32>) {
+    if pcm.len() < 2 { return }
+    let (left, right) = p.held ?? (pcm[0], pcm[1])
+    for i in 0..pcm.len() / 2 {
+        left += (pcm[2 * i] - left) / p.smoothing
+        right += (pcm[2 * i + 1] - right) / p.smoothing
+        pcm[2 * i] = left
+        pcm[2 * i + 1] = right
+    }
+    p.held = .Some((left, right))
+}
+
+/// Moves the sound around the listener.
+pub struct Rotation { priv angle: f64, priv step: f64 }
+
+pub fn rotation(hz: f64) -> Rotation { Rotation { angle: 0.0, step: if hz == 0.0 { 0.0 } else { 1.0 / (RATE / (hz * TURN)) } } }
+
+pub fn rotate(mut r: Rotation, mut pcm: Vec<f32>) {
+    for i in 0..pcm.len() / 2 {
+        let s = std.f64.sin(r.angle)
+        pcm[2 * i] = pcm[2 * i] * (s + 1.0).to_f32() / 2.0
+        pcm[2 * i + 1] = pcm[2 * i + 1] * (1.0 - s).to_f32() / 2.0
+        r.angle += r.step
+    }
+}
+
+/// Makes the loudness swing. `depth` is over 0 and at most 1.
+pub struct Tremolo { priv step: f64, priv depth: f32, priv phase: f32 }
+
+pub fn tremolo(hz: f32, depth: f32) -> Tremolo { Tremolo { step: TURN / RATE * hz.to_f64(), depth: depth / 2.0, phase: 0.0 } }
+
+pub fn tremble(mut t: Tremolo, mut pcm: Vec<f32>) {
+    for i in 0..pcm.len() / 2 {
+        let by = (1.0 - t.depth) + t.depth * std.f64.sin(t.phase.to_f64()).to_f32()
+        t.phase = (t.phase.to_f64() + t.step).to_f32()
+        pcm[2 * i] = by * pcm[2 * i]
+        pcm[2 * i + 1] = by * pcm[2 * i + 1]
+    }
+}
+
+@derive(Copy)
+pub struct KaraokeSettings { level: f32 = 1.0, mono_level: f32 = 1.0, band: f32 = 220.0, width: f32 = 100.0 }
+
+/// Takes out what both channels share, which is mostly the voice, and puts the bass back.
+pub struct Karaoke { priv s: KaraokeSettings, priv a: f32, priv b: f32, priv c: f32, priv y1: f32, priv y2: f32 }
+
+pub fn karaoke(s: KaraokeSettings) -> Karaoke {
+    let c = std.f64.exp(-TURN * s.width.to_f64() / RATE).to_f32()
+    let four: f32 = -4.0
+    let b = ((four * c / (1.0 + c)).to_f64() * std.f64.cos(TURN * s.band.to_f64() / RATE)).to_f32()
+    let a = (std.f64.sqrt((1.0 - b * b / (4.0 * c)).to_f64()) * (1.0 - c).to_f64()).to_f32()
+    Karaoke { s, a, b, c, y1: 0.0, y2: 0.0 }
+}
+
+pub fn remove_voice(mut k: Karaoke, mut pcm: Vec<f32>) {
+    for i in 0..pcm.len() / 2 {
+        let l = pcm[2 * i]
+        let r = pcm[2 * i + 1]
+        let y = (k.a * ((l + r) / 2.0) - k.b * k.y1) - k.c * k.y2
+        k.y2 = k.y1
+        k.y1 = y
+        let kept = y * k.s.mono_level * k.s.level
+        pcm[2 * i] = l - (r * k.s.level) + kept
+        pcm[2 * i + 1] = r - (l * k.s.level) + kept
+    }
+}
+
+const RING: u64 = 192
+/// Samples from the start that are kept again after the end, for reading across it.
+const MARGIN: u64 = 3
+const MOST_DELAY: f32 = 96.0
+const LEAST_DELAY: f32 = 3.0
+
+/// Makes the pitch swing. `depth` is over 0 and at most 1.
+pub struct Vibrato { priv step: f32, priv depth: f32, priv phase: f32, priv rings: Vec<f32>, priv at: u64 }
+
+pub fn vibrato(hz: f32, depth: f32) -> Vibrato {
+    let turn: f32 = 3.1415927 * 2.0
+    Vibrato { step: turn * hz / 48000.0, depth, phase: 0.0, rings: Vec.filled(2 * (RING + MARGIN), 0.0), at: 0 }
+}
+
+/// The value between four samples (third-order Hermite).
+priv fn between(ring: [f32], at: u64, x: f32) -> f32 {
+    let y0 = ring[at]
+    let y1 = ring[at + 1]
+    let y2 = ring[at + 2]
+    let y3 = ring[at + 3]
+    let c1 = 0.5 * (y2 - y0)
+    let c2 = (y0 - 2.5 * y1) + (2.0 * y2 - 0.5 * y3)
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    ((c3 * x + c2) * x + c1) * x + y1
+}
+
+pub fn waver(mut v: Vibrato, mut pcm: Vec<f32>) {
+    let size: f32 = 192.0
+    for i in 0..pcm.len() / 2 {
+        let swing = ((std.f64.sin(v.phase.to_f64()) + 1.0) * 0.5).to_f32()
+        v.phase += v.step
+        while v.phase.to_f64() > TURN { v.phase = (v.phase.to_f64() - TURN).to_f32() }
+        let place = v.at.to_f64().to_f32() - 1.0 - (swing * v.depth * MOST_DELAY + LEAST_DELAY)
+        while place < 0.0 { place += size }
+        while place >= size { place -= size }
+        let whole = place.to_f64().to_u64()
+        let rest = place - whole.to_f64().to_f32()
+        for channel in 0..2 {
+            let start = channel * (RING + MARGIN)
+            let sample = pcm[2 * i + channel]
+            pcm[2 * i + channel] = between(v.rings, start + whole, rest)
+            v.rings[start + v.at] = sample
+            if v.at < MARGIN { v.rings[start + RING + v.at] = sample }
+        }
+        v.at = (v.at + 1) % RING
+    }
+}

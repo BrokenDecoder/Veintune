@@ -1,0 +1,21 @@
+namespace opus.mdct_tests
+
+priv fn round_trip(size: u64) -> f32 {
+    let p = opus.mdct.plan(size)
+    let sound: Vec<f32> = []
+    for i in 0..size * 4 + 120 { sound.push(std.f32.sin(i.to_f64().to_f32() * 0.37) + std.f32.cos(i.to_f64().to_f32() * 0.021)) }
+    let out: Vec<f32> = Vec.filled(sound.len(), 0.0)
+    let freq: Vec<f32> = Vec.filled(size, 0.0)
+    let work: Vec<f32> = Vec.filled(size, 0.0)
+    for b in 0..4 {
+        opus.mdct.to_freq(p, sound, b * size, mut freq, 0, 1, mut work)
+        opus.mdct.to_sound(p, freq, 0, 1, mut out, b * size, mut work)
+    }
+    let worst: f32 = 0.0
+    for i in 120..size * 4 { worst = std.f32.max(worst, std.f32.abs(out[i] - sound[i])) }
+    worst
+}
+
+test "sound_survives_the_way_there_and_back" {
+    for size in [120u64, 240, 480, 960] { assert round_trip(size) < 0.00002 }
+}

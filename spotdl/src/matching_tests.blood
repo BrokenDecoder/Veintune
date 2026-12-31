@@ -1,0 +1,102 @@
+/// Expected values are the literals of upstream `tests/utils/test_matching.py`.
+namespace spotdl.matching
+
+priv fn song_by(name: str, artists: Vec<str>) -> spotdl.Song {
+    spotdl.Song {
+        name: name.clone(), artists: artists.clone(), artist: artists[0].clone(),
+        album_name: .Some(name.clone()), duration: 107.0,
+    }
+}
+
+priv fn result_by(name: str, artists: Vec<str>) -> spotdl.Result {
+    spotdl.Result {
+        source: "YouTubeMusic", url: "https://music.youtube.com/watch?v=0X93DSg2ZQg", verified: true,
+        name: name.clone(), duration: 108.0, author: artists[0].clone(), result_id: "0X93DSg2ZQg",
+        artists: artists.clone(),
+    }
+}
+
+priv fn main_score(song_artists: Vec<str>, credit: str) -> f64 {
+    main_artist_match(song_by("Song", song_artists), result_by("Song", [credit.clone()]))
+}
+
+priv fn others(name: str, artists: Vec<str>, result_name: str, credit: str) -> f64 {
+    other_artists_match(song_by(name, artists), result_by(result_name, [credit.clone()]))
+}
+
+priv fn kept(name: str, artists: Vec<str>, result_name: str, credit: str, verified: bool) -> bool {
+    let song = song_by(name, artists)
+    let result = spotdl.Result { verified, ..result_by(result_name, [credit.clone()]) }
+    order_results([result], song, spotdl.names.song_title(name, artists)).len() == 1
+}
+
+test "main artist against a single credit" {
+    assert main_score(["LUCO", "Alice Gray"], "LUCO") == 100.0
+    assert main_score(["LUCO", "Alice Gray"], "LUCO & Alice Gray") == 100.0
+    assert main_score(["LUCO", "Alice Gray"], "LUCA") == 0.0
+    assert main_score(["Queen", "David Bowie"], "Queens of the Stone Age") == 0.0
+    assert main_score(["LUCO", "Alice Gray"], "LUCO mit Alice Gray") == 100.0
+    assert main_score(["Drake", "Rihanna"], "Drake Bell") == 0.0
+    assert main_score(["The The", "Alice Gray"], "The Weeknd") == 0.0
+    assert main_score(["A$$AP Rocky", "Skepta"], "ASAP Rocky") >= 85.0
+    assert main_score(["Alpha Bravo", "Alpha"], "Alpha Bravo & Alpha") == 100.0
+    assert main_score(["Alpha", "Alpha Bravo"], "Alpha Bravo & Alpha") == 100.0
+}
+
+test "other artists folded into the title or the credit" {
+    let two: Vec<str> = ["LUCO", "Alice Gray"]
+    assert others("Wasted", two, "Wasted (feat. Alice Gray)", "LUCO") == 100.0
+    assert others("Wasted (feat. Alice Gray)", two, "Wasted (feat. Alice Gray)", "LUCO") == 100.0
+    assert others("Wasted", two, "Wasted", "LUCO & Alice Gray") == 100.0
+    assert others("Wasted", two, "Wasted", "LUCO") == 0.0
+    assert others("With or Without You", two, "With or Without You (feat. Alice Gray)", "LUCO") == 100.0
+    assert others("Wasted - Remix", two, "Wasted (mit Alice Gray) [Remix]", "LUCO") == 100.0
+}
+
+test "other artists that only look credited" {
+    assert others("Love Me", ["LUCO", "Love"], "Love Me", "LUCO") == 0.0
+    assert others("Wasted", ["Gray", "Alice Gray"], "Wasted (feat. Alice)", "Gray") == 0.0
+    assert others("🔥", ["LUCO", "🔥"], "🔥", "LUCO") == 0.0
+    assert others(
+        "zapach zimy i papierosów", ["Hodak", "Miroff", "DJ Eprom"],
+        "Hodak/Miroff - zapach zimy i papierosów (feat. DJ Eprom)", "Hodak",
+    ) == 100.0
+}
+
+test "other artists named like the main artist" {
+    let khalid: Vec<str> = ["DJ Khalid", "Khalid"]
+    assert others("Song", khalid, "Song", "DJ Khalid") == 0.0
+    assert others("Song", khalid, "DJ Khalid - Song", "DJ Khalid") == 0.0
+    assert others("Song", khalid, "Song", "DJ Khalid & Khalid") == 100.0
+    assert others("Song", khalid, "Song (feat. Khalid)", "DJ Khalid") == 100.0
+    assert others("Song", ["Khalid", "DJ Khalid"], "Song", "DJ Khalid") == 100.0
+}
+
+test "order_results keeps true matches and drops lookalikes" {
+    assert kept("Wasted", ["LUCØ", "Alice Gray"], "Wasted (feat. Alice Gray)", "LUCØ", true)
+    assert kept("U Da One", ["Velmar", "Misdemeanor"], "U Da One", "Velmar und Misdemeanor", true)
+    assert !kept("Under Pressure", ["Queen", "David Bowie"], "Under Pressure", "Queens of the Stone Age", true)
+    assert !kept("Too Good", ["Drake", "Rihanna"], "Too Good (feat. Rihanna)", "Drake Bell", true)
+    assert kept("Song Title", ["Alpha", "Bravo", "Charlie", "Delta"], "Alpha/Bravo - Song Title (feat. Charlie)", "Alpha", false)
+}
+
+test "album match needs both albums" {
+    let song = spotdl.Song { album_name: .None, ..song_by("Song", ["A"]) }
+    assert album_match(song, spotdl.Result { album: .Some("Album"), ..result_by("Song", ["A"]) }) == 0.0
+}
+
+priv fn viewed(id: str, views: u64, score: f64) -> Match {
+    Match { result: spotdl.Result { result_id: id.clone(), views, ..result_by("Song", ["A"]) }, score }
+}
+
+test "pick_best weighs views among close scores" {
+    // 90 + 0 against 86 + 15, capped at 100; the distant third is ignored.
+    let best = pick_best([viewed("a", 10, 90.0), viewed("b", 1000, 86.0), viewed("c", 9000, 50.0)])
+    assert best is .Some(m) && m.result.result_id == "b" && m.score == 100.0
+    assert pick_best([]).is_none()
+}
+
+test "pick_best answers the last close match when views tie" {
+    let best = pick_best([viewed("a", 5, 90.0), viewed("b", 5, 86.0)])
+    assert best is .Some(m) && m.result.result_id == "b"
+}

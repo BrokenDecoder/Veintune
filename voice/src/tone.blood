@@ -1,0 +1,130 @@
+/// Volume and filters in a call. Packets are opened, changed and packed again, but only while something
+/// is switched on; otherwise they go out as they came.
+namespace voice.tone
+
+const NORMAL: i64 = 100
+const FULL_SCALE: f32 = 32768.0
+/// Bits in a second of the packets made here: about what the sources send.
+const RATE: i64 = 128_000
+/// Packets that a fresh decoder is given before the first one that is heard.
+const LEAD_IN: u64 = 4
+
+/// `percent` is the player's volume, 100 being unchanged.
+pub struct Settings { percent: i64 = NORMAL, filters: sound.chain.Settings = sound.chain.Settings {} }
+
+/// What works on the packets while something is switched on.
+priv struct Bench {
+    chain: sound.chain.Chain,
+    percent: i64,
+    decoder: Option<opus.decoder.Decoder>,
+    encoder: opus.encoder.Encoder,
+    /// Changed sound that does not fill a packet yet.
+    rest: Vec<f32>,
+    /// A finished packet that was not sent yet.
+    ready: Option<Vec<u8>>,
+}
+
+pub struct Tone { priv bench: Option<Bench> }
+
+pub fn plain() -> Tone { Tone { bench: .None } }
+
+/// Whether packets are changed on their way.
+pub fn is_on(t: Tone) -> bool { t.bench.is_some() }
+
+/// Whether a packet waits that the deck no longer has.
+pub fn holds(t: Tone) -> bool {
+    let .Some(b) = t.bench else { return false }
+    b.ready.is_some() || !b.rest.is_empty()
+}
+
+/// Takes on new settings. Sound that is under way goes on without a break.
+pub fn set(mut t: Tone, s: Settings) fails { sound.chain.Unusable } {
+    let chain = sound.chain.create(s.filters)?
+    if s.percent == NORMAL && !sound.chain.is_on(chain) {
+        t.bench = .None
+        return
+    }
+    let fresh = match std.mem.take(mut t.bench) {
+        .Some(b) => Bench { chain, percent: s.percent, ..b },
+        .None => Bench { chain, percent: s.percent, decoder: .None, encoder: opus.encoder.create(RATE), rest: [], ready: .None },
+    }
+    t.bench = .Some(fresh)
+}
+
+/// The track or the place in it changed: nothing from before may be heard.
+pub fn jump(mut t: Tone) {
+    let .Some(b) = std.mem.take(mut t.bench) else { return }
+    b.decoder = .None
+    b.rest = []
+    b.ready = .None
+    b.encoder = opus.encoder.create(RATE)
+    t.bench = .Some(b)
+}
+
+/// Other packets went out in between, so listeners no longer have what the encoder builds on.
+pub fn pause(mut t: Tone) {
+    let .Some(b) = std.mem.take(mut t.bench) else { return }
+    b.encoder = opus.encoder.create(RATE)
+    t.bench = .Some(b)
+}
+
+/// The next packet to send. It stays the same until `sent`.
+pub fn next(mut t: Tone, mut d: voice.deck.Deck) -> Option<Vec<u8>> {
+    let .Some(b) = std.mem.take(mut t.bench) else { return voice.deck.peek(mut d) }
+    if b.ready.is_none() { b.ready = make(mut b, mut d) }
+    let out = b.ready.clone()
+    t.bench = .Some(b)
+    out
+}
+
+/// The packet from `next` went out.
+pub fn sent(mut t: Tone, mut d: voice.deck.Deck) {
+    let .Some(b) = std.mem.take(mut t.bench) else {
+        voice.deck.advance(mut d)
+        return
+    }
+    b.ready = .None
+    t.bench = .Some(b)
+}
+
+priv fn make(mut b: Bench, mut d: voice.deck.Deck) -> Option<Vec<u8>> {
+    let want = 2 * opus.encoder.SIZE
+    while b.rest.len() < want {
+        let .Some(packet) = voice.deck.peek(mut d) else { break }
+        let decoder = std.mem.take(mut b.decoder) ?? warmed(d)
+        let pcm = open(mut decoder, packet)
+        b.decoder = .Some(decoder)
+        voice.deck.advance(mut d)
+        change(mut b, mut pcm)
+        b.rest.append_cloned(pcm)
+    }
+    if b.rest.len() < want {
+        // Only the end of a track is filled up with silence; a source that is late gets its time.
+        if b.rest.is_empty() || !voice.deck.is_over(d) { return .None }
+        for _ in b.rest.len()..want { b.rest.push(0.0) }
+    }
+    let packet = opus.encoder.encode(mut b.encoder, b.rest.slice(0, want))
+    b.rest = b.rest.slice(want, b.rest.len())
+    .Some(packet)
+}
+
+/// A decoder that has heard what comes before the next packet.
+priv fn warmed(d: voice.deck.Deck) -> opus.decoder.Decoder {
+    let out = opus.decoder.create()
+    for p in voice.deck.lead_in(d, LEAD_IN) { let _ = open(mut out, p) }
+    out
+}
+
+/// The sound of a packet; silence for one that is damaged.
+priv fn open(mut d: opus.decoder.Decoder, packet: Vec<u8>) -> Vec<f32> {
+    opus.decoder.decode(mut d, packet) catch { opus.packet.Broken { .. } => Vec.filled(2 * voice.deck.lasts(packet), 0.0) }
+}
+
+priv fn change(mut b: Bench, mut pcm: Vec<f32>) {
+    if sound.chain.is_on(b.chain) { sound.chain.apply(mut b.chain, mut pcm) }
+    if b.percent == NORMAL { return }
+    // lavaplayer turns the sound up or down in whole numbers of 16 bits.
+    let whole: Vec<i16> = [std.f32.clamp(x * FULL_SCALE, -32768.0, 32767.0).to_f64().to_i64().to_i16() for x in pcm]
+    sound.volume.apply(mut whole, b.percent)
+    for i in 0..pcm.len() { pcm[i] = whole[i].to_i64().to_f64().to_f32() / FULL_SCALE }
+}
