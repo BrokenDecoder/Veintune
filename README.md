@@ -21,13 +21,25 @@ Radio does not start playing yet, and Commons is not reliable. Likes, the queue 
 
 ## Quick start
 
-You need Windows x64, Blood 0.0.27 and Clang 16 or newer.
+You need Windows x64 or Linux x64, Blood 0.0.27 and Clang 16 or newer.
 
 ```sh
 blood build veintune.main -o veintune/build/veintune.exe
 python veintune/icon/stamp.py veintune/build/veintune.exe    # adds the icon
 veintune/build/veintune.exe
 ```
+
+On Linux the same build gives a single executable, and a release ships it as a tar.gz:
+
+```sh
+blood build veintune.main -o veintune/build/veintune
+veintune/build/veintune
+```
+
+It needs `libasound2`, `libfreetype6`, `libharfbuzz0b`, `libfontconfig1`, `libwayland-client0`,
+`libxkbcommon0`, `libxcb1`, `libxcb-randr0` and `libdbus-1-3`. Build it with
+`clang libasound2-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libwayland-dev
+libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev` installed.
 
 ## What's inside
 
@@ -76,8 +88,9 @@ dotdl download https://open.spotify.com/track/...
 
 ## Status
 
-- Windows is the platform that has been tried. Blood itself is pre-alpha.
-- Linux and macOS code has not been built or run. It would play only Opus, without real covers or a folder dialog.
+- Windows is the platform that has been tried with sound and a window. Blood itself is pre-alpha.
+- Linux builds and its tests pass in the workflow, and a release carries the Linux x64 binary. It has not been run on a Linux desktop with sound: it would play only Opus, without real covers or a folder dialog.
+- macOS builds and its tests pass in the workflow, but it has not been run.
 - Discord voice is tested against a stand-in, not a real call, and the encryption is not audited.
 - YouTube may refuse part of a song at any time.
 
