@@ -134,13 +134,13 @@ jobs:
           cp LICENSE package/LICENSE.txt
           cp opus/LICENSE package/LICENSE-opus.txt
           cp sound/LICENSE package/LICENSE-sound.txt
-          cd package && zip -r "../Veintune-$GITHUB_REF_NAME-windows-x64.zip" .
+          (cd package && zip -r "../Veintune-$GITHUB_REF_NAME-windows-x64.zip" .)
 
           cp LICENSE package-linux/LICENSE.txt
           cp opus/LICENSE package-linux/LICENSE-opus.txt
           cp sound/LICENSE package-linux/LICENSE-sound.txt
           # Keeps the executable bit, which `zip` drops when it is not given one.
-          tar -C package-linux -czf "../Veintune-$GITHUB_REF_NAME-linux-x64.tar.gz" .
+          tar -C package-linux -czf "Veintune-$GITHUB_REF_NAME-linux-x64.tar.gz" .
 
       - name: Release
         env:
