@@ -4,6 +4,12 @@
 
 <p align="center">A music player and open-source music tools, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
 
+<p align="center"><img src="screenshots/1-home.png" width="820" alt="Home: popular playlists and songs"></p>
+
+| Queue | Stats | Library |
+|---|---|---|
+| ![Queue and what is playing](screenshots/2-queue.png) | ![Listening stats and most played songs](screenshots/3-stats.png) | ![Liked songs](screenshots/4-library.png) |
+
 ## Veintune, the app
 
 - **Home:** songs picked at random from your country's YouTube Music Top 100, and playlists for ten places.
