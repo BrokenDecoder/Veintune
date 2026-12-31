@@ -7,6 +7,8 @@ const PIXEL: u64 = 4
 
 /// `c/cover.c`.
 pub shareable extern service Pictures {
+    /// 1 where this system has a picture decoder.
+    fn reads() -> i32 = "veintune_cover_reads"
     fn decode(bytes: [u8], barred: i32, side: u32, mut out: [u8]) -> i32 = "veintune_cover_decode"
 }
 

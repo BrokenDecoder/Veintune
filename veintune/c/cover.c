@@ -52,6 +52,8 @@ static HRESULT decode(IWICImagingFactory *f, const uint8_t *bytes, size_t len, i
     return hr;
 }
 
+int32_t veintune_cover_reads(void) { return 1; }
+
 // 1 when `out`, which holds `side` by `side` pixels, was filled. Any thread may call it.
 int32_t veintune_cover_decode(const uint8_t *bytes, size_t len, int32_t barred, uint32_t side, uint8_t *out, size_t room) {
     if (len == 0 || len > MOST_BYTES || side == 0 || side > 1024 || room != (size_t)side * side * 4) return 0;
@@ -66,6 +68,9 @@ int32_t veintune_cover_decode(const uint8_t *bytes, size_t len, int32_t barred, 
     return SUCCEEDED(hr) ? 1 : 0;
 }
 #else
+// There is no decoder here yet, so the drawn covers stay.
+int32_t veintune_cover_reads(void) { return 0; }
+
 int32_t veintune_cover_decode(const uint8_t *bytes, size_t len, int32_t barred, uint32_t side, uint8_t *out, size_t room) {
     (void)bytes; (void)len; (void)barred; (void)side; (void)out; (void)room;
     return 0;
