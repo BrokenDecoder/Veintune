@@ -1,0 +1,259 @@
+/// Spotify Web API responses turned into songs.
+namespace dotdl.spotify
+
+/// Metadata that could not be fetched or understood.
+pub struct LookupError { reason: str }
+
+/// Where metadata comes from. `path` is relative to `/v1/`.
+pub service Catalog {
+    fn fetch(path: str) -> std.json.Value fails { LookupError };
+}
+
+/// A named list of songs.
+pub struct SongList { pub name: str, pub url: str, pub songs: Vec<dotdl.Song> }
+
+const API: str = "https://api.spotify.com/v1/"
+const TOKEN_URL: str = "https://accounts.spotify.com/api/token"
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+}
+
+priv fn item(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+}
+
+priv fn names(v: std.json.Value) -> Vec<str> {
+    [dotdl.text_field(item(v, i), "name") ?? "" for i in 0..v.len()]
+}
+
+/// The url of the largest image.
+priv fn cover(images: std.json.Value) -> Option<str> {
+    let best: Option<str> = .None
+    let best_area: i64 = -1
+    for i in 0..images.len() {
+        let image = item(images, i)
+        let side = std.num.clamp(dotdl.int_field(image, "width") ?? 0, 0, 100_000)
+        let area = side * std.num.clamp(dotdl.int_field(image, "height") ?? 0, 0, 100_000)
+        if area > best_area {
+            best = dotdl.text_field(image, "url")
+            best_area = area
+        }
+    }
+    best
+}
+
+/// The four-digit year of a release date.
+priv fn year_of(date: Option<str>) -> Option<i64> {
+    let .Some(text) = date else { return .None }
+    let year: Option<i64> = try std.num.parse_i64(dotdl.names.take_chars(text, 4))
+    year
+}
+
+/// The fields a track object holds by itself; the album ones come from `album`.
+priv fn track_song(track: std.json.Value, album: std.json.Value) -> dotdl.Song {
+    let artists = names(field(track, "artists"))
+    let date = dotdl.text_field(album, "release_date")
+    dotdl.Song {
+        name: dotdl.text_field(track, "name") ?? "",
+        artist: artists.get_cloned(0) ?? "", artists,
+        album_id: dotdl.text_field(album, "id"),
+        album_name: dotdl.text_field(album, "name"),
+        album_artist: names(field(album, "artists")).get_cloned(0),
+        album_type: dotdl.text_field(album, "album_type"),
+        disc_number: dotdl.int_field(track, "disc_number"),
+        duration: ((dotdl.int_field(track, "duration_ms") ?? 0) / 1000).to_f64(),
+        year: year_of(date), date,
+        track_number: dotdl.int_field(track, "track_number"),
+        tracks_count: dotdl.int_field(album, "total_tracks"),
+        song_id: dotdl.text_field(track, "id") ?? "",
+        explicit: dotdl.bool_field(track, "explicit"),
+        url: dotdl.text_field(field(track, "external_urls"), "spotify") ?? "",
+        isrc: dotdl.text_field(field(track, "external_ids"), "isrc"),
+        cover_url: cover(field(album, "images")),
+    }
+}
+
+/// The disc number of the album's last track.
+priv fn last_disc(album: std.json.Value) -> Option<i64> {
+    let items = field(field(album, "tracks"), "items")
+    if items.len() == 0 { return .None }
+    dotdl.int_field(item(items, items.len() - 1), "disc_number")
+}
+
+/// `song` with the fields only a full album object has.
+priv fn with_album(song: dotdl.Song, album: std.json.Value) -> dotdl.Song {
+    dotdl.Song {
+        disc_count: last_disc(album),
+        publisher: .Some(dotdl.text_field(album, "label") ?? ""),
+        copyright_text: dotdl.text_field(item(field(album, "copyrights"), 0), "text"),
+        ..song.clone()
+    }
+}
+
+/// The id after `kind/` in a Spotify url, or `.None` when there is none.
+pub fn id_of(url: str, kind: str) -> Option<str> {
+    let marker = "$kind/"
+    let found: Option<u64> = try url.find(marker)
+    let .Some(at) = found else { return .None }
+    let out = ""
+    for i in at + marker.len()..url.len() {
+        if !std.text.is_ascii_alnum(url.byte(i)) { break }
+        out.push_scalar(url.byte(i).to_u32())
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
+/// The full metadata of the track with this id.
+pub fn track(id: str) -> dotdl.Song needs { Catalog } fails { LookupError } {
+    let raw = Catalog.fetch("tracks/$id")?
+    let name = (dotdl.text_field(raw, "name") ?? "").trim()
+    if name.is_empty() || (dotdl.int_field(raw, "duration_ms") ?? 0) == 0 {
+        fail LookupError { reason: "track no longer exists: $id" }
+    }
+    let artist_id = dotdl.text_field(item(field(raw, "artists"), 0), "id") ?? ""
+    let album_id = dotdl.text_field(field(raw, "album"), "id") ?? ""
+    let artist = Catalog.fetch("artists/$artist_id")?
+    let album = Catalog.fetch("albums/$album_id")?
+    let genres = dotdl.list_field(album, "genres") ?? []
+    for g in dotdl.list_field(artist, "genres") ?? [] { genres.push(g.clone()) }
+    dotdl.Song {
+        genres: .Some(genres), artist_id: .Some(artist_id), popularity: dotdl.int_field(raw, "popularity"),
+        ..with_album(track_song(raw, album), album)
+    }
+}
+
+/// The track that best answers a text search.
+pub fn search(text: str) -> dotdl.Song needs { Catalog } fails { LookupError } {
+    let query = ""
+    std.url.encode_component(mut query, text)
+    let found = Catalog.fetch("search?q=$query&type=track&limit=10")?
+    let id = dotdl.text_field(item(field(field(found, "tracks"), "items"), 0), "id")
+    let .Some(first) = id else { fail LookupError { reason: "no results found for: $text" } }
+    track(first)?
+}
+
+/// Every page of a paged list, first page included.
+priv fn pages(first: str) -> Vec<std.json.Value> needs { Catalog } fails { LookupError } {
+    let out: Vec<std.json.Value> = []
+    let next: Option<str> = .Some(first.clone())
+    while next is .Some(path) {
+        let page = Catalog.fetch(path)?
+        let items = field(page, "items")
+        for i in 0..items.len() { out.push(item(items, i)) }
+        next = match dotdl.text_field(page, "next") {
+            .Some(url) => .Some(relative(url)?),
+            .None => .None,
+        }
+    }
+    out
+}
+
+/// The part of an API url after `/v1/`; the token is never sent to another host.
+priv fn relative(url: str) -> str fails { LookupError } {
+    if !url.starts_with(API) { fail LookupError { reason: "unexpected page url" } }
+    url[API.len()..url.len()].clone()
+}
+
+/// The songs of an album. Their genres are unknown until they are looked up one by one.
+pub fn album(id: str) -> SongList needs { Catalog } fails { LookupError } {
+    let raw = Catalog.fetch("albums/$id")?
+    let songs: Vec<dotdl.Song> = []
+    for t in pages("albums/$id/tracks?limit=50")? {
+        if !t.is_object() || (dotdl.bool_field(t, "is_local") ?? false) { continue }
+        songs.push(with_album(track_song(t, raw), raw))
+    }
+    SongList { name: dotdl.text_field(raw, "name") ?? "", url: "https://open.spotify.com/album/$id", songs }
+}
+
+/// The songs of a playlist; local files, podcasts and removed tracks are skipped.
+pub fn playlist(id: str) -> SongList needs { Catalog } fails { LookupError } {
+    let raw = Catalog.fetch("playlists/$id")?
+    let songs: Vec<dotdl.Song> = []
+    let entries = pages("playlists/$id/items?limit=100") catch {
+        LookupError { reason } => fail LookupError { reason: "$reason (Spotify shows the songs of a playlist only to its owner)" },
+    }
+    for i in 0..entries.len() {
+        let old = field(entries[i], "track")
+        let t = if old.is_object() { old } else { field(entries[i], "item") }
+        let usable = t.is_object() && !(dotdl.bool_field(t, "is_local") ?? false) &&
+            (dotdl.text_field(t, "type") ?? "") == "track" && dotdl.text_field(t, "id").is_some() &&
+            (dotdl.int_field(t, "duration_ms") ?? 0) != 0
+        if !usable { continue }
+        songs.push(dotdl.Song { list_position: .Some(i.to_i64() + 1), ..track_song(t, field(t, "album")) })
+    }
+    SongList { name: dotdl.text_field(raw, "name") ?? "", url: "https://open.spotify.com/playlist/$id", songs }
+}
+
+/// Curl options shared by every request: quiet, https only, no redirects, status on the last line.
+priv fn curl_args(url: str) -> Vec<str> {
+    ["--silent", "--show-error", "--proto", "=https", "--max-time", "30", "--write-out", "\n%{http_code}", "--url", url.clone()]
+}
+
+/// Runs curl and reads a JSON answer. `secrets` reach curl through its environment, so they
+/// never appear on a command line.
+priv fn send(args: Vec<str>, secrets: Vec<str>) -> std.json.Value needs { dotdl.runner.Runner } fails { LookupError } {
+    read(exchange(args, secrets)?)?
+}
+
+/// The JSON of an answer that is a success.
+priv fn read(answer: Answer) -> std.json.Value fails { LookupError } {
+    if answer.status == "429" { fail LookupError { reason: "Spotify's request limit is reached; try again later" } }
+    if answer.status != "200" { fail LookupError { reason: "Spotify answered HTTP ${answer.status}" } }
+    std.json.Value.parse(answer.body) catch { _ => fail LookupError { reason: "Spotify sent invalid JSON" } }
+}
+
+/// What Spotify answered, whatever its status.
+priv struct Answer { status: str, body: str }
+
+priv fn exchange(args: Vec<str>, secrets: Vec<str>) -> Answer needs { dotdl.runner.Runner } fails { LookupError } {
+    let done = dotdl.runner.Runner.run("curl", args, secrets) catch { e => fail LookupError { reason: "cannot run curl: $e" } }
+    if !(done.status is .Code(0)) { fail LookupError { reason: "curl failed: ${dotdl.runner.last_line(done.stderr)}" } }
+    let end: Option<u64> = try done.stdout.rfind("\n")
+    let .Some(at) = end else { fail LookupError { reason: "curl printed no status" } }
+    Answer { status: done.stdout[at + 1..done.stdout.len()].trim(), body: done.stdout[0..at].clone() }
+}
+
+/// An access token for the app whose credentials are in the environment.
+pub fn login() -> str needs { dotdl.runner.Runner } fails { LookupError } {
+    let args = curl_args(TOKEN_URL)
+    for a in [
+        "--variable", "%SPOTIFY_CLIENT_ID", "--variable", "%SPOTIFY_CLIENT_SECRET",
+        "--expand-user", "{{SPOTIFY_CLIENT_ID}}:{{SPOTIFY_CLIENT_SECRET}}", "--data", "grant_type=client_credentials",
+    ] { args.push(a.clone()) }
+    let reply = send(args, [])?
+    let .Some(token) = dotdl.text_field(reply, "access_token") else { fail LookupError { reason: "Spotify returned no token" } }
+    token
+}
+
+/// Curl options for one lookup; the token comes from the environment.
+priv fn lookup_args(path: str) -> Vec<str> {
+    let args = curl_args("$API$path")
+    for a in ["--variable", "%SPOTDL_TOKEN", "--expand-header", "Authorization: Bearer {{SPOTDL_TOKEN}}"] { args.push(a.clone()) }
+    args
+}
+
+priv fn keep(token: str) -> std.sync.Shared<std.sync.Mutex<str>> { std.sync.Shared.new_mutex<str>(token.clone()) }
+
+/// The real Spotify Web API, reached with curl 8.3 or later. A token lasts an hour, so a long
+/// run gets a new one when Spotify stops taking the old.
+pub layer Catalog.Live(move token: str): Catalog needs { dotdl.runner.Runner } {
+    let current: std.sync.Shared<std.sync.Mutex<str>> = keep(token)
+    fn fetch(path: str) -> std.json.Value fails { LookupError } {
+        let args = lookup_args(path)
+        let old = std.sync.Shared.with_mutex(current) { t => t.clone() }
+        let answer = exchange(args, ["SPOTDL_TOKEN=$old"])?
+        if answer.status != "401" { return read(answer)? }
+        let new = login()?
+        std.sync.Shared.with_mutex(current) { t => t = new.clone() }
+        send(args, ["SPOTDL_TOKEN=$new"])?
+    }
+}
+
+/// Used when no credentials are set: every lookup explains what is missing.
+pub layer Catalog.Missing: Catalog {
+    fn fetch(_path: str) -> std.json.Value fails { LookupError } {
+        fail LookupError { reason: "set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET to look songs up" }
+    }
+}

@@ -1,0 +1,23 @@
+/// How long one redraw takes on the pages with the most on them.
+namespace veintune.draw_bench
+
+priv fn redraw(mut b: std.perf.Bencher, page: veintune.model.Page) -> u64 {
+    let s = veintune.model.fresh()
+    for i in 0..5u64 { veintune.model.apply(mut s, .Enqueue(i)) }
+    veintune.model.apply(mut s, .Play(3))
+    veintune.model.apply(mut s, .Go(page))
+    let scene = ui.Scene.open<veintune.model.Msg>(2048, 1320.0, 840.0)
+    let sh = ui.FakeShell {}
+    let n: u64 = 0
+    while b.step() {
+        s.at_ms = (n * veintune.model.TICK_MS) % veintune.model.length_ms(s)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, veintune.shell.draw)
+        n += 1
+    }
+    n
+}
+
+pub fn bench_home(mut b: std.perf.Bencher) -> u64 { redraw(mut b, .Home) }
+pub fn bench_search(mut b: std.perf.Bencher) -> u64 { redraw(mut b, .Search) }
+pub fn bench_queue(mut b: std.perf.Bencher) -> u64 { redraw(mut b, .Queue) }

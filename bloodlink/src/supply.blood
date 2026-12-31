@@ -71,7 +71,7 @@ pub fn over(mut s: Supply, why: Option<str>) needs { speaker.Windows } {
 /// Opens a song `from_ms` into it. What arrives bit by bit is passed over up to there.
 pub fn open(what: What, from_ms: u64) -> Supply needs { speaker.Windows, std.sys.Process, std.sys.Fs } fails { voice.codec.Refused, speaker.Trouble } {
     let s = Supply {
-        deck: voice.deck.create(from_ms), tap: voice.source.idle(), decoder: speaker.decoder()?, file: .None, place: 0, ended: false, bad: 0, growth: .None,
+        deck: voice.deck.create(from_ms), tap: voice.source.idle(), decoder: speaker.decoder(), file: .None, place: 0, ended: false, bad: 0, growth: .None,
     }
     errdefer close(move s)
     match what {
@@ -130,7 +130,7 @@ fn within(pcm: Vec<f32>, place: u64, skip: u64, end: Option<u64>) -> Vec<f32> {
 
 /// A packet's sound, or silence of the same length when it is damaged.
 priv fn decoded(mut s: Supply, packet: Vec<u8>) -> Vec<f32> needs { speaker.Windows } fails { speaker.Trouble } {
-    match try speaker.decode(s.decoder, packet) {
+    match try speaker.decode(mut s.decoder, packet) {
         .Ok(pcm) => {
             s.bad = 0
             pcm.clone()
@@ -209,9 +209,9 @@ pub fn seek(mut s: Supply, ms: u64) needs { speaker.Windows } fails { speaker.Tr
         return
     }
     if !voice.deck.seek(mut s.deck, std.num.min(ms, voice.deck.length(s.deck))) { return }
-    speaker.restart(s.decoder)
+    speaker.restart(mut s.decoder)
     for p in voice.deck.lead_in(s.deck, LEAD_IN) {
         // A damaged one only makes the start less clean.
-        speaker.decode(s.decoder, p) catch { speaker.Trouble { .. } => continue }
+        speaker.decode(mut s.decoder, p) catch { speaker.Trouble { .. } => continue }
     }
 }

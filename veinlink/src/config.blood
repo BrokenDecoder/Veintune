@@ -1,0 +1,114 @@
+/// Settings from `application.yml`, with the environment on top.
+namespace veinlink.config
+
+const DEFAULT_PORT: u16 = 2333
+const DEFAULT_ADDRESS: str = "0.0.0.0"
+const DEFAULT_UPDATE_SECONDS: u64 = 5
+/// Longest accepted interval between player updates: a day.
+const MAX_UPDATE_SECONDS: u64 = 86_400
+
+/// What the server runs with.
+pub struct Config {
+    address: str,
+    port: u16,
+    password: str,
+    update_seconds: u64,
+    disabled_filters: Vec<str>,
+    sources: veinlink.sources.Settings,
+    /// Lets voice connections go unencrypted to private addresses. For tests only.
+    insecure_voice: bool,
+}
+
+/// Settings that cannot be used.
+pub struct Bad { why: str }
+
+/// `veinlink.server.password` to `LAVALINK_SERVER_PASSWORD`, as Spring maps names.
+priv fn env_name(path: str) -> str {
+    std.text.ascii_upper_str(path.replace(".", "_").replace("-", ""))
+}
+
+priv fn node(doc: yaml.Doc, path: str) -> Option<yaml.NodeId> {
+    let .Some(root) = doc.root_id() else { return .None }
+    let at = root
+    for key in path.split(".") {
+        if !(doc.kind(at) is .Map) { return .None }
+        let .Some(next) = doc.get(at, key) else { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+/// The setting at `path`: from the environment, else from the file.
+priv fn setting(doc: yaml.Doc, env: (str) -> Option<str>, path: str) -> Option<str> {
+    if env(env_name(path)) is .Some(v) { return .Some(v) }
+    let .Some(id) = node(doc, path) else { return .None }
+    if !(doc.kind(id) is .Scalar) { return .None }
+    doc.as_str(id)
+}
+
+priv fn whole(text: Option<str>, path: str, normal: u64, most: u64) -> u64 fails { Bad } {
+    let .Some(s) = text else { return normal }
+    let n = std.num.parse_u64(s) catch { _ => fail Bad { why: "$path must be a whole number" } }
+    if n > most { fail Bad { why: "$path must be at most $most" } }
+    n
+}
+
+/// Reads `text` as `application.yml`.
+pub fn parse(text: str, env: (str) -> Option<str>) -> Config fails { Bad } {
+    let doc = yaml.parse(text) catch {
+        yaml.Error { kind: _, line, col: _, offset: _, msg } => fail Bad { why: "line $line: $msg" },
+    }
+    let password = setting(doc, env, "lavalink.server.password") ?? ""
+    if password.is_empty() { fail Bad { why: "lavalink.server.password must be set" } }
+    let port = whole(setting(doc, env, "server.port"), "server.port", DEFAULT_PORT.to_u64(), std.u16.MAX.to_u64())?
+    let every = whole(
+        setting(doc, env, "lavalink.server.playerUpdateInterval"),
+        "lavalink.server.playerUpdateInterval", DEFAULT_UPDATE_SECONDS, MAX_UPDATE_SECONDS,
+    )?
+    if every == 0 { fail Bad { why: "lavalink.server.playerUpdateInterval must be at least 1" } }
+    let off = [name.clone() for name in veinlink.filters.names() if is_off(doc, env, name)]
+    Config {
+        address: setting(doc, env, "server.address") ?? DEFAULT_ADDRESS,
+        port: port.to_u16(),
+        password: password,
+        update_seconds: every,
+        disabled_filters: off,
+        sources: sources(doc, env)?,
+        insecure_voice: flag(doc, env, "lavalink.server.insecureVoiceForTests", false),
+    }
+}
+
+priv fn flag(doc: yaml.Doc, env: (str) -> Option<str>, path: str, normal: bool) -> bool {
+    let .Some(text) = setting(doc, env, path) else { return normal }
+    std.text.ascii_lower_str(text) == "true"
+}
+
+/// The words of a setting that is a list; a single text counts as one word.
+priv fn words(doc: yaml.Doc, env: (str) -> Option<str>, path: str) -> Vec<str> {
+    if setting(doc, env, path) is .Some(one) { return [one.clone()] }
+    let out: Vec<str> = []
+    let .Some(id) = node(doc, path) else { return out }
+    if !(doc.kind(id) is .Seq) { return out }
+    for i in 0..doc.child_count(id) {
+        if doc.at(id, i) is .Some(item) && doc.as_str(item) is .Some(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+priv fn sources(doc: yaml.Doc, env: (str) -> Option<str>) -> veinlink.sources.Settings fails { Bad } {
+    let tool = words(doc, env, "lavalink.server.ytDlp")
+    if !tool.is_empty() && tool[0].trim().is_empty() { fail Bad { why: "lavalink.server.ytDlp must name a program" } }
+    let has_id = env("SPOTIFY_CLIENT_ID") is .Some(id) && !id.is_empty()
+    let has_secret = env("SPOTIFY_CLIENT_SECRET") is .Some(secret) && !secret.is_empty()
+    veinlink.sources.Settings {
+        youtube: flag(doc, env, "lavalink.server.sources.youtube", true),
+        spotify: has_id && has_secret,
+        local: flag(doc, env, "lavalink.server.sources.local", false),
+        yt_dlp: tool,
+    }
+}
+
+priv fn is_off(doc: yaml.Doc, env: (str) -> Option<str>, filter: str) -> bool {
+    let given = setting(doc, env, "lavalink.server.filters.$filter") ?? "true"
+    std.text.ascii_lower_str(given) == "false"
+}

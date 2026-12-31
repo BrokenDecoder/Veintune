@@ -1,0 +1,72 @@
+/// One song in a list, with a live equaliser over the cover of the one that plays.
+namespace serumui.components
+
+pub const TRACK_ROW_H: f32 = 60.0
+
+pub struct TrackRow {
+    pub title: str
+    pub artist: str
+    pub time: str
+    pub art: u64
+    /// The real cover, once it is here.
+    pub picture: ui.ImageId = ui.ImageId.none()
+    pub liked: bool = false
+    pub current: bool = false
+    pub levels: [f32; 5]
+    /// In a queue the last button removes the song; elsewhere it adds it.
+    pub queued: bool = false
+}
+
+pub fn track_names<Msg>(mut v: ui.View<Msg>, key: str, title: str, artist: str, lit: bool, p: serumui.Palette) {
+    let title_sid = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(if lit { p.link } else { p.text }), animate: true })
+    let artist_sid = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        // One line each: what does not fit is cut off and cannot spill out of the row.
+        let one = v.style(ui.Style { clip_children: true })
+        v.col("one", ui.Box { h: .Fixed { pt: 18.0 }, style: one }) { mut v => v.text("title", title, title_sid) }
+        v.col("two", ui.Box { h: .Fixed { pt: 16.0 }, style: one }) { mut v => v.text("artist", artist, artist_sid) }
+    }
+}
+
+pub fn track_row<Msg>(mut v: ui.View<Msg>, ix: u64, t: TrackRow, p: serumui.Palette, move play: Msg, move like: Msg, move last: Msg) {
+    let (hover_bg, pressed_bg) = serumui.hover_pair(p.raised, p.text)
+    let st = v.style(ui.Style {
+        bg: .Some(if t.current { p.selected } else { p.raised })
+        hover_bg
+        pressed_bg
+        radius: 14.0
+        pad: ui.Insets.xy(8.0, 8.0)
+        animate: true
+        // Rows further down come from further away, so that a list settles from the top.
+        fade_enter: true
+        enter_dy: 6.0 + std.num.min(ix, 8).to_f32() * 5.0
+    })
+    let over = v.hover_within(v.scope_id().index(ix))
+    let time_sid = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(p.muted) })
+    let shade_sid = v.style(ui.Style { bg: .Some(p.bg.with_alpha(0.62)), radius: 9.0, fade_enter: true })
+    v.row_ix(ix, ui.Box { h: .Fixed { pt: TRACK_ROW_H }, gap: 12.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move play)
+        v.describe_label("${t.title}, ${t.artist}")
+        v.stack("cover", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 } }) { mut v =>
+            v.decorative()
+            cover_picture(mut v, "art", t.picture, t.art, 44.0, 44.0, 9.0)
+            if t.current {
+                v.row("shade", ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade_sid }) { mut v =>
+                    equaliser(mut v, "levels", t.levels, serumui.Palette { accent: p.link, ..p })
+                }
+            } else if over {
+                v.row("start", ui.Box { h: .Fill, align: .Center, justify: .Center, style: shade_sid }) { mut v =>
+                    glyph(mut v, "play", .Play, 18.0, ui.Color.from_rgb(0xffffffu32, 1.0))
+                }
+            }
+        }
+        track_names(mut v, "names", t.title, t.artist, t.current, p)
+        glyph_button(mut v, "like", if t.liked { "Unlike" } else { "Like" }, if t.liked { .HeartFull } else { .Heart }, 34.0, t.liked, p, move like)
+        icon_button(
+            mut v, "last", if t.queued { "Remove from queue" } else { "Add to queue" }, if t.queued { "xmark" } else { "plus" }
+            ButtonSpec { kind: .Ghost, radius: 10.0 }, p, move last
+        )
+        v.text_box("time", t.time, .Fixed { pt: 38.0 }, .Hug, time_sid)
+        v.spacer("end", .Fixed { pt: 2.0 }, .Fill)
+    }
+}

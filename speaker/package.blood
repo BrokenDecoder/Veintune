@@ -1,8 +1,11 @@
 Package {
     name: "speaker"
     version: "0.1.0"
+    deps: [Dep { name: "opus", source: .Path { path: "../opus" } }]
     ffi: Ffi {
         symbols: ["bl_*"]
         windows: Link { c_sources: ["c/windows.c", "c/files.c", "c/growing.c"], libs: ["mfplat", "mfreadwrite", "mfuuid", "ole32", "propsys", "winmm"] }
+        linux: Link { c_sources: ["c/posix.c"], libs: ["asound"] }
+        macos: Link { c_sources: ["c/posix.c"], frameworks: ["AudioToolbox"] }
     }
 }

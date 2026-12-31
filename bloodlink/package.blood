@@ -7,6 +7,6 @@ Package {
         Dep { name: "music", source: .Path { path: "../music" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "speaker", source: .Path { path: "../speaker" }, allow_ffi: true },
         Dep { name: "voice", source: .Path { path: "../voice" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
-        Dep { name: "youtube", source: .Path { path: "../youtube" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "bture", source: .Path { path: "../bture" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
     ]
 }

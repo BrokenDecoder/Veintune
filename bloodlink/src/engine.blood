@@ -1,4 +1,4 @@
-/// The player without a face: a program such as Bloodfy sends it orders and reads its news. It plays one
+/// The player without a face: a program such as Veintune sends it orders and reads its news. It plays one
 /// song at a time; what comes next is up to the program.
 ///
 /// `run` holds its thread, so fork it. It opens no window and prints nothing.
@@ -20,6 +20,8 @@ pub enum Order {
     /// Searches, or for `.File` looks at the file with that path. YouTube also takes addresses of videos and
     /// playlists. `ask` comes back with the answer.
     Find { ask: u64, place: Place, words: str, count: u64 }
+    /// Asks which country the listener is in.
+    Region { ask: u64 }
     /// Plays a song in place of the present one. `serial` comes back in the news; give each play its own.
     Play { serial: u64, song: Song, start_ms: u64 }
     Pause { on: bool }
@@ -45,6 +47,8 @@ pub enum News {
     Short { serial: u64, until_ms: u64 }
     Found { ask: u64, songs: Vec<Song> }
     NotFound { ask: u64, why: str }
+    /// The two letters of the listener's country.
+    Region { ask: u64, country: str }
     /// The entry of the Archive that plays has these songs. The first one is what is heard.
     Parts { serial: u64, songs: Vec<Song> }
     /// The song goes on as this copy of it, because its own source stopped sending.
@@ -60,6 +64,7 @@ enum Job {
     /// Fetches a copy of a song from elsewhere.
     Replace { run: u64, song: Song }
     Check { server: music.subsonic.Server }
+    Region { ask: u64 }
 }
 
 /// The run that the player is at, for the threads that fetch.
@@ -406,6 +411,7 @@ priv fn obey(mut d: Desk, news: std.sync.Channel<News>, jobs: std.sync.Channel<J
         .Find { ask, place, words, count } => {
             let _ = jobs.send(.Find { ask, place, words: words.clone(), count, server: d.server.clone() })
         },
+        .Region { ask } => { let _ = jobs.send(.Region { ask }) },
         .Play { serial, song, start_ms } => play(mut d, news, jobs, move Wanted { serial, length_ms: song.length_ms, song: song.clone(), start_ms }),
         .Pause { on } => {
             d.paused = on

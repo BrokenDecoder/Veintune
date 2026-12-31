@@ -1,0 +1,14 @@
+Package {
+    name: "veinlink"
+    version: "0.1.0"
+    entry: "veinlink.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "yaml", source: .Blood },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "sound", source: .Path { path: "../sound" } },
+        Dep { name: "voice", source: .Path { path: "../voice" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "dotdl", source: .Path { path: "../dotdl" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio] },
+        Dep { name: "bture", source: .Path { path: "../bture" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+    ]
+}

@@ -1,0 +1,232 @@
+/// HTTP and websocket framing for one connection: bytes received in, bytes to send out.
+namespace veinlink.wire
+
+/// Largest request body taken.
+const MAX_BODY: u64 = 2_097_152
+/// Largest websocket message taken; clients have nothing to say on it.
+const MAX_MESSAGE: u64 = 65_536
+/// A connection this far behind on reading is dropped.
+const MAX_BACKLOG: u64 = 16_777_216
+/// How long a plain HTTP connection may stay quiet.
+const IDLE_MS: u64 = 60_000
+const RESPONSE_VERSION: str = "Lavalink-Api-Version"
+
+/// One connection.
+pub struct Conn {
+    id: u64,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    /// Where the search for the end of the request head stopped.
+    scan: u64,
+    /// Whether it became a websocket.
+    socket: bool,
+    /// Whether to close once `tx` is sent.
+    closing: bool,
+    /// When bytes last arrived.
+    heard: u64,
+    /// A request that waits for a track, and whether the connection stays open after it.
+    waiting: Option<Waiting>,
+    /// What it waits for, until the server takes note.
+    asks: Vec<veinlink.loader.Ask>,
+}
+
+priv struct Waiting { request: veinlink.api.Request, keep: bool }
+
+/// What a new session may need: a random id, and the date for response headers.
+pub struct Fresh { session: str, date: [u8; 37] }
+
+/// A connection that has said nothing yet.
+pub fn accept(id: u64, now: veinlink.player.Now) -> Conn {
+    Conn {
+        id: id, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), scan: 0,
+        socket: false, closing: false, heard: now.mono, waiting: .None, asks: [],
+    }
+}
+
+priv fn header(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span = http.header(rx, head, name) catch { NotFound {} => return .None }
+    let from = span.off.to_u64()
+    let text = std.text.from_utf8_slice(rx[from..from + span.len.to_u64()]) catch { std.Malformed { at: _ } => return .None }
+    .Some(text)
+}
+
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Put => "PUT",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+priv fn write(mut c: Conn, r: veinlink.api.Reply, date: [u8; 37], keep: bool) {
+    let w = http.begin_response(mut c.tx, r.status, date)
+    let _ = http.push_header(mut c.tx, w, RESPONSE_VERSION, "4")
+    if !r.kind.is_empty() { let _ = http.push_header(mut c.tx, w, "Content-Type", r.kind) }
+    if r.status != 204 { let _ = http.push_header(mut c.tx, w, "Content-Length", "${r.body.len()}") }
+    if !keep { let _ = http.push_header(mut c.tx, w, "Connection", "close") }
+    http.finish_headers(mut c.tx, move w)
+    c.tx.push_str(r.body)
+    if !keep { c.closing = true }
+}
+
+/// Handles everything complete in `c.rx`. Returns one line per REST request, for the log.
+pub fn receive(mut c: Conn, mut n: veinlink.node.Node, fresh: Fresh, now: veinlink.player.Now) -> Vec<str> {
+    let log: Vec<str> = []
+    if c.closing {
+        c.rx.clear()
+        return log
+    }
+    c.heard = now.mono
+    // Requests are answered in order, so later ones wait too.
+    while !c.closing && c.waiting.is_none() {
+        let more = if c.socket { frame(mut c) } else { request(mut c, mut n, fresh, now, mut log) }
+        if !more { break }
+    }
+    log
+}
+
+/// Handles one request; `false` when there is no whole one.
+priv fn request(mut c: Conn, mut n: veinlink.node.Node, fresh: Fresh, now: veinlink.player.Now, mut log: Vec<str>) -> bool {
+    let limits = http.ConnLimits { max_body: MAX_BODY }
+    match http.next_request_with_limits(c.rx, mut c.scan, limits) {
+        .More => return false,
+        .Refused { status, at: _ } => {
+            write(mut c, veinlink.api.error_reply(status, veinlink.api.reason(status), "", now.wall), fresh.date, false)
+            return false
+        },
+        .Whole(req) => {
+            let used = req.wire_len()
+            let path = http.path(c.rx, req.head)
+            if path == "/v4/websocket" && http.is_upgrade_request(c.rx, req.head) {
+                upgrade(mut c, req.head, mut n, fresh, now)
+            } else {
+                let from = req.body.off.to_u64()
+                let r = veinlink.api.Request {
+                    method: method_name(req.head.method), path: path, query: http.query_text(c.rx, req.head),
+                    password: header(c.rx, req.head, "Authorization"),
+                    body: c.rx.view_of()[from..from + req.body.len.to_u64()].to_vec(),
+                }
+                handle(mut c, mut n, r, req.head.keep_alive, .None, fresh, now, mut log)
+            }
+            c.rx.consume(used)
+            c.scan = 0
+            true
+        },
+    }
+}
+
+/// Answers `r`, or sets it aside until its track is found.
+priv fn handle(
+    mut c: Conn, mut n: veinlink.node.Node, r: veinlink.api.Request, keep: bool, found: Option<veinlink.sources.Found>,
+    fresh: Fresh, now: veinlink.player.Now, mut log: Vec<str>,
+) {
+    match veinlink.api.answer(mut n, r, found, now) {
+        .Done { reply } => {
+            log.push("${r.method} ${r.path} ${reply.status}")
+            write(mut c, reply, fresh.date, keep)
+        },
+        .Waits { identifier } => {
+            c.asks.push(.Load { conn: c.id, identifier: identifier.clone() })
+            c.waiting = .Some(Waiting { request: r.clone(), keep: keep })
+        },
+    }
+}
+
+/// Finishes the request that waited for `found`, then goes on with later ones.
+pub fn resolve(mut c: Conn, mut n: veinlink.node.Node, found: veinlink.sources.Found, fresh: Fresh, now: veinlink.player.Now) -> Vec<str> {
+    let log: Vec<str> = []
+    let .Some(w) = std.mem.take(mut c.waiting) else { return log }
+    handle(mut c, mut n, w.request, w.keep, .Some(found.clone()), fresh, now, mut log)
+    log.append_move(receive(mut c, mut n, fresh, now))
+    log
+}
+
+/// Answers a websocket handshake and opens or resumes a session.
+priv fn upgrade(mut c: Conn, head: http.RequestHead, mut n: veinlink.node.Node, fresh: Fresh, now: veinlink.player.Now) {
+    let given = header(c.rx, head, "Authorization") ?? ""
+    if !veinlink.api.same_password(given, n.config.password) {
+        write(mut c, veinlink.api.Reply { status: 401, kind: "", body: "" }, fresh.date, false)
+        return
+    }
+    let user = header(c.rx, head, "User-Id") ?? ""
+    let number: Option<i64> = try { .Some(std.num.parse_i64(user)?) } catch {
+        std.Malformed { at: _ } => .None,
+        std.Overflow {} => .None,
+    }
+    if user.is_empty() || (number is .Some(x) && x == 0) {
+        write(mut c, veinlink.api.Reply { status: 400, kind: "", body: "" }, fresh.date, false)
+        return
+    }
+    let wanted = header(c.rx, head, "Session-Id")
+    let resumed = if wanted is .Some(id) { veinlink.node.can_resume(n, id) } else { false }
+    let key = header(c.rx, head, "Sec-WebSocket-Key") ?? ""
+    let extra = "$RESPONSE_VERSION: 4\r\nSession-Resumed: $resumed\r\n"
+    if !http.write_websocket_upgrade(mut c.tx, key, extra, fresh.date) {
+        write(mut c, veinlink.api.Reply { status: 400, kind: "", body: "" }, fresh.date, false)
+        return
+    }
+    c.socket = true
+    if number.is_none() {
+        // Upstream accepts the handshake, then fails on the id and closes with an error.
+        close(mut c, http.WS_CLOSE_INTERNAL_ERROR)
+        return
+    }
+    let _ = veinlink.node.open(mut n, c.id, (number ?? 0).to_u64(), wanted, fresh.session, now)
+}
+
+priv fn close(mut c: Conn, code: u16) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_CLOSE, payload, .None)
+    c.closing = true
+}
+
+/// Handles one websocket frame; `false` when there is no whole one. Text is ignored: v4 clients
+/// use the REST API.
+priv fn frame(mut c: Conn) -> bool {
+    match http.ws_decode_frame(c.rx, MAX_MESSAGE) {
+        .Incomplete => false,
+        .TooLarge { len: _, max: _ } => {
+            close(mut c, http.WS_CLOSE_MESSAGE_TOO_BIG)
+            false
+        },
+        .Malformed => {
+            close(mut c, http.WS_CLOSE_PROTOCOL_ERROR)
+            false
+        },
+        .Frame { frame, consumed } => {
+            c.rx.consume(consumed)
+            if !frame.masked {
+                close(mut c, http.WS_CLOSE_PROTOCOL_ERROR)
+                return false
+            }
+            if frame.opcode == http.WS_OPCODE_PING {
+                http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PONG, frame.payload, .None)
+            }
+            if frame.opcode == http.WS_OPCODE_CLOSE {
+                close(mut c, http.WS_CLOSE_NORMAL)
+                return false
+            }
+            true
+        },
+    }
+}
+
+/// Queues session messages as text frames.
+pub fn send(mut c: Conn, messages: Vec<str>) {
+    if c.closing { return }
+    for m in messages {
+        http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(m), .None)
+    }
+}
+
+/// Whether the connection should be dropped: quiet too long, or not reading.
+pub fn is_stale(c: Conn, now: veinlink.player.Now) -> bool {
+    if c.tx.len() > MAX_BACKLOG { return true }
+    (!c.socket || c.closing) && c.waiting.is_none() && now.mono - c.heard > IDLE_MS
+}

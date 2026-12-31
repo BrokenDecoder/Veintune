@@ -1,0 +1,32 @@
+/// Program entry.
+namespace dotdl_cli
+
+/// Whether the Spotify app credentials are set.
+priv fn has_credentials() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("SPOTIFY_CLIENT_ID").is_some() && std.sys.Env.var_non_empty("SPOTIFY_CLIENT_SECRET").is_some()
+}
+
+/// Parses the command line, runs it and reports failures on standard error.
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let o = cli.parse_versioned<dotdl.app.Options>("dotdl", "0.1.0", std.os.args())?
+        provide { dotdl.runner.Runner.Live } {
+            if has_credentials() {
+                let token = dotdl.spotify.login()?
+                provide { dotdl.spotify.Catalog.Live(move token) } { dotdl.app.run(o)? }
+            } else {
+                provide { dotdl.spotify.Catalog.Missing } { dotdl.app.run(o)? }
+            }
+        }
+    } catch {
+        dotdl.app.AppError { reason } => complain(reason),
+        dotdl.spotify.LookupError { reason } => complain(reason),
+        std.sys.IoError { path, kind } => complain("$path: $kind"),
+        usage => cli.report(usage),
+    }
+}
+
+priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("dotdl: $reason")
+    1
+}

@@ -8,7 +8,7 @@ const NS_PER_MS: u64 = 1_000_000
 
 /// How a device breaks once it has played `after` frames.
 @derive(Copy)
-pub enum Fault { None, Gone { after: u64, refuses: u64 }, Stuck { after: u64 } }
+pub enum Fault { NoDecoder, None, Gone { after: u64, refuses: u64 }, Stuck { after: u64 } }
 
 struct State { fault: Fault, frames: u64, at: u64, queue: Vec<f32>, heard: Vec<f32>, since: u64, opened: u64 }
 
@@ -22,7 +22,7 @@ pub service Control {
 
 priv fn broken(s: State) -> bool {
     match s.fault {
-        .None => false,
+        .None | .NoDecoder => false,
         .Gone { after, .. } | .Stuck { after } => s.heard.len() >= after,
     }
 }
@@ -83,7 +83,7 @@ pub layer Windows(fault: Fault, frames: u64): speaker.Windows, Control needs { s
     let state: std.sync.Shared<std.sync.Mutex<State>> = begin(fault, frames)
     fn heard() -> Vec<f32> { std.sync.Shared.with_mutex(state) { s => s.heard.clone() } }
     fn opened() -> u64 { std.sync.Shared.with_mutex(state) { s => s.opened } }
-    fn decoder_open() -> Option<speaker.DecoderHandle> { .Some(speaker.decoder_handle(1)) }
+    fn decoder_open() -> Option<speaker.DecoderHandle> { match fault { .NoDecoder => .None, _ => .Some(speaker.decoder_handle(1)) } }
     fn decoder_close(_d: speaker.DecoderHandle) {}
     fn decoder_flush(_d: speaker.DecoderHandle) {}
     fn decode(_d: speaker.DecoderHandle, _packet: [u8], mut _out: [f32]) -> i64 { -1 }

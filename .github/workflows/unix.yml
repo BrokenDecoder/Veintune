@@ -1,0 +1,60 @@
+# Builds the parts that run outside Windows on Linux and macOS, and runs their tests.
+# A green run means they build and the tests pass; it does not mean sound or the window were tried.
+name: Linux and macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.27"
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86-64 Linux and Apple Silicon.
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the libraries the window and sound code use
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libasound2-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check .
+
+      - name: Build the console player
+        run: blood build bloodlink_cli.main -o out/bloodlink
+
+      - name: Build Veintune
+        if: success() || failure()
+        run: blood build veintune.main -o out/veintune
+
+      - name: Test
+        if: success() || failure()
+        run: |
+          failed=0
+          for package in opus bture music bloodlink veintune; do
+            blood test "$package" || failed=1
+          done
+          exit $failed

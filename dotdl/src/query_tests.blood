@@ -1,0 +1,40 @@
+/// Routing follows upstream `get_simple_songs` in `spotdl/utils/search.py`.
+namespace dotdl.query
+
+test "classify routes queries" {
+    assert classify("https://open.spotify.com/intl-de/track/abc?si=1") == .Track("abc")
+    assert classify("https://open.spotify.com/album/abc") == .Album("abc")
+    assert classify("https://open.spotify.com/playlist/abc") == .Playlist("abc")
+    assert classify("songs.spotdl") == .SaveFile("songs.spotdl")
+    assert classify("dirty palm ropes") == .Text("dirty palm ropes")
+    assert classify("https://youtu.be/x|https://open.spotify.com/track/abc") ==
+        .Pair { video: "https://youtu.be/x", track: "https://open.spotify.com/track/abc" }
+}
+
+test "classify names what it cannot do" {
+    assert classify("https://open.spotify.com/artist/abc") is .Unsupported(_)
+    assert classify("https://www.youtube.com/watch?v=x") is .Unsupported(_)
+    assert classify("album: ropes") is .Unsupported(_)
+    assert classify("saved") is .Unsupported(_)
+    assert classify("https://open.spotify.com/track/abc|https://youtu.be/x") is .Unsupported(_)
+}
+
+test "list songs carry their list" {
+    let list = dotdl.spotify.SongList { name: "Mix", url: "u", songs: [dotdl.Song { name: "A", list_position: .Some(1) }, dotdl.Song { name: "B", list_position: .Some(2) }] }
+    let plain = from_list(list, false)
+    assert plain[1].list_length == .Some(2)
+    assert plain[1].track_number.is_none()
+    let numbered = from_list(list, true)
+    assert numbered[1].track_number == .Some(2)
+    assert numbered[1].album_name == .Some("Mix")
+}
+
+test "merge keeps known fields and fills the rest" {
+    let known = dotdl.Song { name: "Mine", artists: ["A"], artist: "A", album_name: .Some("Mine LP") }
+    let full = dotdl.Song { name: "Theirs", artists: ["B"], artist: "B", album_name: .Some("Theirs LP"), year: .Some(2021), url: "u" }
+    let both = merge(known, full)
+    assert both.name == "Mine"
+    assert both.album_name == .Some("Mine LP")
+    assert both.year == .Some(2021)
+    assert both.url == "u"
+}

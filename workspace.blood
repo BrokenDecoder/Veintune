@@ -1,5 +1,5 @@
 Workspace {
-    members: ["voice", "play", "spotdl", "spotdl-cli", "lavalink", "speaker", "youtube", "opus", "sound", "music", "bloodlink", "bloodlink-cli", "bloodfy front", "bloodfy front/serumui"]
+    members: ["voice", "play", "dotdl", "dotdl-cli", "veinlink", "speaker", "bture", "opus", "sound", "music", "bloodlink", "bloodlink-cli", "veintune", "veintune/serumui"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },

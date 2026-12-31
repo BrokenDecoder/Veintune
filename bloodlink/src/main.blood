@@ -3,5 +3,5 @@ namespace bloodlink
 
 /// Answers as the YouTube tool; `args` without the word `youtube`.
 pub fn youtube_tool(args: Vec<str>) -> u8 needs { std.sys.Host } {
-    provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()) } { youtube.tool.run(args) }
+    provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()) } { bture.tool.run(args) }
 }

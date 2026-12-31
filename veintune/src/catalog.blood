@@ -1,0 +1,113 @@
+/// What the window knows about songs. It opens with YouTube Music's charts; `tracks` stand in for them in tests
+/// and previews.
+namespace veintune.catalog
+
+pub struct Track {
+    pub title: str
+    pub artist: str
+    /// 0 when it is not known.
+    pub length_ms: u64
+    /// Songs that were searched for have none.
+    pub genre: Option<u64>
+    /// Where the player finds it, once that is known.
+    pub song: Option<bloodlink.engine.Song>
+    /// The address of its picture, or nothing.
+    pub cover: str
+    pub art: Art = .Unasked
+}
+
+/// How far a picture is. One that failed is asked for again when the song is played or found again.
+@derive(Copy, Eq)
+pub enum Art { Unasked, Asked, Failed, Here(ui.ImageId) }
+
+pub const GENRES: u64 = 10
+
+/// The charts the window shows, the first of which fills the home page.
+pub fn chart_names() -> Vec<str> {
+    ["Global", "India", "USA", "UK", "Mexico", "Brazil", "Germany", "France", "Korea", "Japan"]
+}
+
+/// The country's two letters for each of `chart_names`; the world has none.
+pub fn chart_codes() -> Vec<str> { ["", "IN", "US", "GB", "MX", "BR", "DE", "FR", "KR", "JP"] }
+
+/// YouTube Music's "Top 100" playlist of each, in the order of `chart_names`.
+pub fn chart_links() -> Vec<str> {
+    let ids: Vec<str> = [
+        "PL4fGSI1pDJn5kI81J1fYWK5eZRl1zJ5kM", "PL4fGSI1pDJn40WjZ6utkIuj2rNg-7iGsq", "PL4fGSI1pDJn6O1LS0XSdF3RyO0Rq_LDeI"
+        "PL4fGSI1pDJn6_f5P3MnzXg9l3GDfnSlXa", "PL4fGSI1pDJn6fko1AmNa_pdGPZr5ROFvd", "PL4fGSI1pDJn7rGBE8kEC0CqTa1nMh9AKB"
+        "PL4fGSI1pDJn6KpOXlp0MH8qA9tngXaUJ-", "PL4fGSI1pDJn7bK3y1Hx-qpHBqfr6cesNs", "PL4fGSI1pDJn6jXS_Tv_N9B8Z0HTRVJE0m"
+        "PL4fGSI1pDJn4-UIb6RKHdxam-oAUULIGB"
+    ]
+    ["https://www.youtube.com/playlist?list=$id" for id in ids]
+}
+
+pub fn genres() -> Vec<str> {
+    ["Lofi", "Bollywood", "Phonk", "Hip Hop", "Punjabi", "Pop", "K-Pop", "Rock", "R&B", "Indie"]
+}
+
+/// `video` is where the picture comes from.
+priv fn song(title: str, artist: str, seconds: u64, genre: u64, video: str) -> Track {
+    Track { title: title.clone(), artist: artist.clone(), length_ms: seconds * 1000, genre: .Some(genre), song: .None, cover: "https://i.ytimg.com/vi/$video/hqdefault.jpg" }
+}
+
+pub fn tracks() -> Vec<Track> {
+    [
+        song("Alfaaz", "Hamza Malik, Zain Zohaib", 214, 4, "cQq6iLF66Gc"),
+        song("Stop The Wedding!", "Ashe", 187, 5, "DLV8FpyxZPQ"),
+        song("Flaurrr", "Frost Children, Kim Petras", 164, 5, "KXN9pC3K08k"),
+        song("El Padrino", "Myke Towers", 201, 3, "2cfIIflIQUw"),
+        song("AK47", "Meek Mill", 254, 3, "hszft1Y5atQ"),
+        song("Courage", "SAULT", 384, 8, "IWZhuhtUWTE"),
+        song("To Speak or To Die", "Mulaa Joans", 217, 9, "Kxx5c8F_YBc"),
+        song("SLICK Afro Remix", "Victony, Rema", 176, 8, "ARDLTNsiwf0"),
+        song("NIL", "Hurricane Wisdom", 119, 3, "bGoTQ0HSUjs"),
+        song("Lighthouse", "Petey USA", 277, 9, "91KK3P_r-_0"),
+        song("Amarillo Slim", "Charley Crockett", 239, 7, "2cACh7HzdZg"),
+        song("SIETE", "Clave Especial", 136, 5, "aS5KnnQosKY"),
+    ]
+}
+
+/// A song the player found.
+/// What a video's title says besides the song's name.
+priv fn is_noise(inside: str) -> bool {
+    let low = inside.lower()
+    low.contains("official") || low.contains("video") || low.contains("lyric") || low.contains("audio") || low.contains("visuali")
+}
+
+/// A song's name without "(Official Video)" and whatever follows a bar. What would leave nothing is kept.
+pub fn tidy(title: str) -> str {
+    let out = title.split("|")[0].clone()
+    for (open, close) in [("(", ")"), ("[", "]")] {
+        loop {
+            let from = out.find(open) ?? break
+            let to = out[from..out.len()].find(close) ?? break
+            if !is_noise(out[from..from + to]) { break }
+            out = "${out[0..from]}${out[from + to + 1..out.len()]}"
+        }
+    }
+    let kept = out.trim().replace("  ", " ")
+    if kept.is_empty() { title.clone() } else { kept.clone() }
+}
+
+pub fn from_player(song: bloodlink.engine.Song) -> Track {
+    Track { title: tidy(song.title), artist: song.artist.clone(), length_ms: song.length_ms, genre: .None, song: .Some(song.clone()), cover: song.cover.clone() }
+}
+
+pub fn place_name(p: bloodlink.engine.Place) -> str {
+    match p { .YouTube => "YouTube", .Audius => "Audius", .Archive => "Internet Archive", .Commons => "Wikimedia", .Radio => "Radio", .Server => "Your server", .File => "This computer" }
+}
+
+/// The genre of `t`, or where it comes from.
+pub fn kind(t: Track, names: Vec<str>) -> str {
+    if t.genre is .Some(g) { return names[g].clone() }
+    if t.song is .Some(song) { place_name(song.place) } else { "" }
+}
+
+/// Whether `t` has every word of `query` in its title, artist or genre.
+pub fn matches(t: Track, names: Vec<str>, query: str) -> bool {
+    let hay = std.text.ascii_lower_str("${t.title} ${t.artist} ${kind(t, names)}")
+    for word in std.text.ascii_lower_str(query).split(" ") {
+        if !word.is_empty() && !hay.contains(word) { return false }
+    }
+    true
+}

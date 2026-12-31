@@ -1,0 +1,462 @@
+namespace veintune.model
+
+priv fn song(id: str, title: str) -> bloodlink.engine.Song {
+    bloodlink.engine.Song { place: .YouTube, id: id.clone(), title: title.clone(), artist: "Someone", length_ms: 60_000 }
+}
+
+/// Answers the question about the current song.
+priv fn resolve(mut s: State) { apply(mut s, .News(.Found { ask: s.asked, songs: [song("aaaaaaaaaaa", "Found")] })) }
+
+priv fn at(mut s: State, place_ms: u64) { apply(mut s, .News(.State { serial: s.serial, mood: .Playing, place_ms, length_ms: 60_000, arrived_ms: 34_000 })) }
+
+priv fn over(mut s: State, cut: Option<str>) { apply(mut s, .News(.Finished { serial: s.serial, cut: cut.clone() })) }
+
+/// The state with song `i` in the player.
+priv fn with(i: u64) -> State {
+    let s = fresh()
+    apply(mut s, .Play(i))
+    resolve(mut s)
+    s.orders.clear()
+    s
+}
+
+test "playing a song shows it, and playing it again pauses" {
+    let s = fresh()
+    apply(mut s, .Play(3))
+    assert s.current == .Some(3)
+    assert s.playing
+    apply(mut s, .Play(3))
+    assert !s.playing
+}
+
+test "the queue plays before the next song" {
+    let s = fresh()
+    apply(mut s, .Play(0))
+    apply(mut s, .Enqueue(7))
+    apply(mut s, .Next)
+    assert s.current == .Some(7)
+    assert s.queue.is_empty()
+}
+
+test "the last song stops unless repeat is on" {
+    let last = fresh().tracks.len() - 1
+    let s = with(last)
+    over(mut s, .None)
+    assert !s.playing
+    apply(mut s, .Repeat)
+    apply(mut s, .Toggle)
+    assert s.at_ms == 0
+    over(mut s, .None)
+    assert s.current == .Some(0)
+    assert s.playing
+}
+
+test "repeat one starts the same song over" {
+    let s = with(2)
+    apply(mut s, .Repeat)
+    apply(mut s, .Repeat)
+    at(mut s, 59_000)
+    over(mut s, .None)
+    assert s.orders.len() == 1
+    assert s.current == .Some(2)
+    assert s.at_ms == 0
+}
+
+test "shuffle never picks the same song twice in a row" {
+    let s = fresh()
+    apply(mut s, .Shuffle)
+    apply(mut s, .Play(0))
+    for _ in 0..40u64 {
+        let before = s.current
+        apply(mut s, .Next)
+        assert s.current != before
+    }
+}
+
+test "previous restarts a song that has run, then goes back" {
+    let s = fresh()
+    apply(mut s, .Play(1))
+    apply(mut s, .Play(4))
+    apply(mut s, .Seek(9000))
+    apply(mut s, .Prev)
+    assert s.current == .Some(4)
+    assert s.at_ms == 0
+    apply(mut s, .Prev)
+    assert s.current == .Some(1)
+}
+
+test "back and forward retrace the pages" {
+    let s = fresh()
+    apply(mut s, .Go(.Genre(2)))
+    apply(mut s, .Go(.Queue))
+    apply(mut s, .Back)
+    assert s.page == .Genre(2)
+    apply(mut s, .Forward)
+    assert s.page == .Queue
+    apply(mut s, .Forward)
+    assert s.page == .Queue
+}
+
+test "search reads title, artist and genre in any case" {
+    let s = fresh()
+    apply(mut s, .Query("rema SLICK"))
+    assert s.page == .Search
+    assert found(s) == [7]
+    apply(mut s, .Query("zzz"))
+    assert found(s).is_empty()
+}
+
+test "volume stays in range and unmutes" {
+    let s = fresh()
+    apply(mut s, .Mute)
+    apply(mut s, .Volume(400))
+    assert s.volume == FULL
+    assert !s.muted
+    apply(mut s, .Volume(2))
+    apply(mut s, .Quieter)
+    assert s.volume == 0
+}
+
+test "liking twice takes the like back" {
+    let s = fresh()
+    apply(mut s, .Like(5))
+    assert s.liked == [5]
+    apply(mut s, .Like(5))
+    assert s.liked.is_empty()
+}
+
+test "a pause holds, also when older news still says that the song plays" {
+    let s = with(0)
+    at(mut s, 500)
+    apply(mut s, .Toggle)
+    assert s.orders.len() == 1 && s.orders[0] is .Pause { on: true }
+    at(mut s, 750)
+    assert !s.playing
+    apply(mut s, .Toggle)
+    assert s.playing && s.orders[1] is .Pause { on: false }
+}
+
+test "the greeting and a new song's title type themselves once" {
+    let s = fresh()
+    assert typing(s)
+    for _ in 0..HELLO.len() { apply(mut s, .Type) }
+    assert !typing(s)
+    apply(mut s, .Play(1))
+    assert typing(s) && s.titled == 0
+    for _ in 0..s.tracks[1].title.len() { apply(mut s, .Type) }
+    assert !typing(s)
+}
+
+test "a notice outlives the timer of the one before it" {
+    let s = fresh()
+    apply(mut s, .Enqueue(1))
+    apply(mut s, .Enqueue(2))
+    apply(mut s, .Hush(1))
+    assert s.notice is .Some(n) && n.detail == "Flaurrr"
+    apply(mut s, .Hush(2))
+    assert s.notice.is_none()
+}
+
+test "the stats count each song, artist and genre once" {
+    let s = fresh()
+    for i in [2u64, 0, 2] { apply(mut s, .Play(i)) }
+    assert s.started == 3
+    assert s.heard == [2, 0]
+    assert artists_heard(s) == 4
+    assert genres_heard(s) == 2
+}
+
+test "the first press of play starts the first song" {
+    let s = fresh()
+    apply(mut s, .Toggle)
+    assert s.current == .Some(0)
+}
+
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (luminance(a) + 0.05, luminance(b) + 0.05)
+    if x > y { x / y } else { y / x }
+}
+
+test "every palette keeps its words and buttons readable" {
+    for h in veintune.look.HUES {
+        let p = veintune.look.palette(.Solid, h)
+        assert contrast(p.text, p.accent) >= 4.0
+        assert contrast(p.link, p.raised) >= 4.5
+        assert contrast(p.muted, p.raised) >= 4.5
+    }
+}
+
+test "choosing a palette changes the accent" {
+    let s = fresh()
+    apply(mut s, .Hue(.Amber))
+    assert veintune.look.palette(s.theme, s.hue).accent != veintune.look.palette(s.theme, .Lagoon).accent
+}
+
+test "news is looked for less often where no equaliser shows" {
+    let s = with(0)
+    at(mut s, 1_000)
+    assert tick_ms(s) == TICK_MS
+    apply(mut s, .Go(.Settings))
+    assert tick_ms(s) == SLOW_TICK_MS
+    at(mut s, 59_000)
+    assert tick_ms(s) == TICK_MS
+}
+
+test "a song of the catalog is looked up, then played, and only looked up once" {
+    let s = fresh()
+    apply(mut s, .Play(1))
+    assert s.waiting && !s.loaded
+    assert s.orders.len() == 2
+    assert s.orders[1] is .Find { place, words, .. } && place == .YouTube && words == "Stop The Wedding! Ashe"
+    resolve(mut s)
+    assert s.loaded && s.orders[2] is .Play { song: played, .. } && played.id == "aaaaaaaaaaa"
+    at(mut s, 250)
+    assert !s.waiting && s.at_ms == 250
+    assert length_ms(s) == 60_000
+    s.orders.clear()
+    apply(mut s, .Play(0))
+    apply(mut s, .Play(1))
+    assert s.orders[s.orders.len() - 1] is .Play { .. }
+}
+
+test "a pause while the song is looked up keeps it from starting" {
+    let s = fresh()
+    apply(mut s, .Play(1))
+    apply(mut s, .Toggle)
+    s.orders.clear()
+    resolve(mut s)
+    assert s.orders.is_empty()
+    apply(mut s, .Toggle)
+    assert s.playing && s.orders[0] is .Play { .. }
+}
+
+test "news about an earlier song is not taken for the current one" {
+    let s = with(0)
+    let old = s.serial
+    apply(mut s, .Play(1))
+    resolve(mut s)
+    apply(mut s, .News(.State { serial: old, mood: .Playing, place_ms: 9_000, length_ms: 10_000, arrived_ms: 10_000 }))
+    apply(mut s, .News(.Finished { serial: old, cut: .None }))
+    apply(mut s, .News(.Failed { serial: old, why: "late" }))
+    assert s.current == .Some(1) && s.playing && s.at_ms == 0 && s.notice.is_none()
+}
+
+test "a song that ends hands over to the queue" {
+    let s = with(0)
+    apply(mut s, .Enqueue(5))
+    over(mut s, .None)
+    assert s.current == .Some(5) && s.playing
+}
+
+test "a song that breaks off is told and the next one starts" {
+    let s = with(0)
+    at(mut s, 50_000)
+    over(mut s, .Some("refused"))
+    assert s.current == .Some(1)
+    assert s.notice is .Some(n) && n.detail == "refused" && !n.queued
+}
+
+test "a song that breaks off at once stops the music instead of running through the list" {
+    let s = with(0)
+    over(mut s, .Some("refused"))
+    assert s.current == .Some(0) && !s.playing
+    assert s.notice.is_some()
+}
+
+test "a song that fails can be tried again" {
+    let s = with(0)
+    apply(mut s, .News(.Failed { serial: s.serial, why: "no network" }))
+    assert !s.playing && !s.waiting
+    s.orders.clear()
+    apply(mut s, .Toggle)
+    assert s.playing && s.orders[0] is .Play { .. }
+}
+
+test "the seek bar jumps once, where it comes to rest" {
+    let s = with(0)
+    at(mut s, 1_000)
+    apply(mut s, .Seek(20_000))
+    apply(mut s, .Seek(30_000))
+    at(mut s, 1_250)
+    assert s.at_ms == 30_000
+    apply(mut s, .Settle(s.seeks - 1))
+    assert s.orders.is_empty()
+    apply(mut s, .Settle(s.seeks))
+    assert s.orders.len() == 1 && s.orders[0] is .Seek { ms } && ms == 30_000
+}
+
+test "volume and mute reach the player" {
+    let s = fresh()
+    apply(mut s, .Volume(40))
+    apply(mut s, .Mute)
+    apply(mut s, .Mute)
+    let heard: Vec<u64> = []
+    for o in s.orders { if o is .Volume { percent } { heard.push(percent) } }
+    assert heard == [40, 0, 40]
+}
+
+test "only the last query is searched for, and its answer replaces the known songs" {
+    let s = fresh()
+    apply(mut s, .Query("ra"))
+    apply(mut s, .Query("rain"))
+    apply(mut s, .Look(1))
+    assert s.orders.is_empty() && s.searching
+    apply(mut s, .Look(2))
+    assert s.orders[0] is .Find { words, .. } && words == "rain"
+    let ask = s.asked
+    apply(mut s, .News(.Found { ask, songs: [song("b", "Rain"), song("c", "Rainy"), song("b", "Rain")] }))
+    assert found(s) == [12, 13]
+    assert !s.searching
+    apply(mut s, .Query("rain "))
+    apply(mut s, .News(.Found { ask, songs: [] }))
+    assert s.hits.is_none()
+    apply(mut s, .Query(""))
+    assert found(s).len() == 12
+}
+
+test "a failed search says why, and another place is asked at once" {
+    let s = fresh()
+    apply(mut s, .Query("zzz"))
+    apply(mut s, .Look(1))
+    apply(mut s, .News(.NotFound { ask: s.asked, why: "offline" }))
+    assert s.search_error == .Some("offline") && !s.searching
+    s.orders.clear()
+    apply(mut s, .Source(.Audius))
+    assert s.searching && s.orders[0] is .Find { place, .. } && place == .Audius
+}
+
+test "only time that was heard counts as listening" {
+    let s = with(0)
+    at(mut s, 250)
+    at(mut s, 500)
+    at(mut s, 40_000)
+    assert s.listened_ms == 500
+}
+
+test "a skip past what YouTube sent keeps the song and says why" {
+    let s = with(0)
+    at(mut s, 10_000)
+    apply(mut s, .Seek(50_000))
+    apply(mut s, .Settle(s.seeks))
+    apply(mut s, .News(.Short { serial: s.serial, until_ms: 34_000 }))
+    at(mut s, 10_250)
+    assert s.current == .Some(0) && s.playing && s.at_ms == 10_250
+    assert s.notice is .Some(n) && n.detail == "YouTube only sent the first 0:34 of this song."
+}
+
+test "a picture is asked for once, and drawn when it is here" {
+    let s = fresh()
+    assert pictures_due(mut s).len() == s.samples && pictures_due(mut s).is_empty()
+    assert listening(s) && picture(s, 0).is_none()
+    for i in 0..s.samples { assert pictured(mut s, i, ui.ImageId { raw: 1 + i.to_u32() }).is_empty() }
+    assert !listening(s) && picture(s, 0) == ui.ImageId { raw: 1 }
+}
+
+test "a picture that failed is asked for again when its song is played" {
+    let s = fresh()
+    let _ = pictures_due(mut s)
+    let _ = pictured(mut s, 2, ui.ImageId.none())
+    assert pictures_due(mut s).is_empty()
+    apply(mut s, .Play(2))
+    assert pictures_due(mut s) == [2]
+}
+
+test "old search results give their pictures back, and songs on show keep theirs" {
+    let s = fresh()
+    let gone: Vec<ui.ImageId> = []
+    for round in 0..8u64 {
+        apply(mut s, .Query("round $round"))
+        apply(mut s, .Look(s.queries))
+        let songs: Vec<bloodlink.engine.Song> = []
+        for n in 0..20u64 { songs.push(bloodlink.engine.Song { cover: "https://example.com/$round-$n.jpg", ..song("$round-$n", "Song") }) }
+        apply(mut s, .News(.Found { ask: s.asked, songs }))
+        for i in pictures_due(mut s) { gone.append_move(pictured(mut s, i, ui.ImageId { raw: 1 + i.to_u32() })) }
+    }
+    // 12 of the catalog and 160 found.
+    assert s.pictured.len() == PICTURES && gone.len() == 172 - PICTURES
+    assert !picture(s, 0).is_none() && !picture(s, found(s)[0]).is_none() && picture(s, s.samples).is_none()
+}
+
+test "how much has arrived is kept for its song only" {
+    let s = with(0)
+    at(mut s, 1_000)
+    assert s.arrived_ms == 34_000
+    apply(mut s, .Next)
+    assert s.arrived_ms == 0
+}
+
+priv fn found_songs(n: u64) -> Vec<bloodlink.engine.Song> {
+    let out: Vec<bloodlink.engine.Song> = []
+    for i in 0..n { out.push(song("v$i", "Song $i")) }
+    out
+}
+
+test "the_home_page_is_picked_from_the_chart_that_arrives" {
+    let s = veintune.model.recalling(7)
+    assert s.tracks.is_empty() && s.popular.is_empty() && veintune.model.listening(s)
+    assert s.orders.len() == 1 && s.orders[0] is .Region { ask: 1 }
+    apply(mut s, .News(.Region { ask: 1, country: "ZZ" }))
+    assert s.genres[0] == "Global" && s.orders.len() == 2 && s.orders[1] is .Find { ask: 2, count: 100, .. }
+    apply(mut s, .News(.Found { ask: 2, songs: found_songs(40) }))
+    assert s.popular.len() == veintune.model.HOME && s.lists[0].len() == 40 && veintune.model.found(s) == s.popular
+    let mixed = veintune.model.pick(s.lists[0], 12, 7)
+    assert mixed == s.popular && mixed != veintune.model.pick(s.lists[0], 12, 8)
+    for i in 0..mixed.len() { for j in 0..i { assert mixed[i] != mixed[j] } }
+    assert veintune.model.pick([3, 4], 12, 0).len() == 2 && veintune.model.pick([], 12, std.u64.MAX).is_empty()
+}
+
+test "a_chart_is_asked_for_once_and_can_be_tried_again" {
+    let s = veintune.model.recalling(1)
+    apply(mut s, .News(.NotFound { ask: 1, why: "no country" }))
+    apply(mut s, .News(.NotFound { ask: 2, why: "no network" }))
+    assert s.chart_error == .Some("no network") && !veintune.model.chart_coming(s, 0)
+    apply(mut s, .Reload(0))
+    assert veintune.model.chart_coming(s, 0) && s.chart_error.is_none()
+    apply(mut s, .Go(.Genre(2)))
+    apply(mut s, .Go(.Home))
+    apply(mut s, .Go(.Genre(2)))
+    assert s.orders.len() == 4
+    // The second chart's answer comes first, and has a song of the first.
+    apply(mut s, .News(.Found { ask: 4, songs: found_songs(2) }))
+    assert s.popular.is_empty()
+    apply(mut s, .News(.Found { ask: 3, songs: found_songs(3) }))
+    assert veintune.model.in_genre(s, 2).len() == 2 && veintune.model.in_genre(s, 0).len() == 3 && s.tracks.len() == 3
+}
+
+test "the_listeners_own_chart_comes_first" {
+    let s = veintune.model.recalling(1)
+    assert veintune.model.chart_coming(s, 0)
+    apply(mut s, .News(.Region { ask: 1, country: "IN" }))
+    assert s.genres[0] == "India" && s.genres[1] == "Global" && s.genres.len() == 10
+    assert s.charts[0] == veintune.catalog.chart_links()[1] && s.orders[1] is .Find { ask: 2, .. }
+    let early = veintune.model.recalling(1)
+    apply(mut early, .Go(.Genre(3)))
+    apply(mut early, .News(.Region { ask: 1, country: "IN" }))
+    assert early.genres[0] == "Global"
+}
+
+test "liked_songs_play_in_a_row_and_the_most_played_rise" {
+    let s = veintune.model.fresh()
+    apply(mut s, .PlayLiked)
+    assert s.current.is_none() && veintune.model.most_played(s, 5).is_empty()
+    apply(mut s, .Like(4))
+    apply(mut s, .Like(2))
+    apply(mut s, .PlayLiked)
+    assert s.current == .Some(4) && s.queue == [2]
+    apply(mut s, .Play(2))
+    apply(mut s, .Play(4))
+    apply(mut s, .Play(2))
+    apply(mut s, .Play(6))
+    let top = veintune.model.most_played(s, 2)
+    assert top.len() == 2 && top[0].track == 4 && top[0].times == 2 && top[1].track == 2 && top[1].times == 2
+}
+
+
+test "names_lose_what_a_video_title_adds" {
+    assert veintune.catalog.tidy("Maan Panu - I Met Her Again (Official Music Video)") == "Maan Panu - I Met Her Again"
+    assert veintune.catalog.tidy("Ashke [Official Video] Karan Aujla | Mxrci | Aujla Szn 1") == "Ashke Karan Aujla"
+    assert veintune.catalog.tidy("Hello (Remix)") == "Hello (Remix)" && veintune.catalog.tidy("(Official Video)") == "(Official Video)"
+    assert veintune.catalog.tidy("बारिश (Lyric Video)") == "बारिश" && veintune.catalog.tidy("Open (bracket") == "Open (bracket" && veintune.catalog.tidy("") == ""
+}

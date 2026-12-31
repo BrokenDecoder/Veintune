@@ -103,28 +103,34 @@ pub struct Trouble { pub why: str }
 
 priv fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
 
-/// Turns packets into sound samples.
-pub linear struct Decoder { priv handle: DecoderHandle }
+/// Turns packets into sound samples, with Windows' decoder, or where there is none with the one in `opus`.
+pub linear struct Decoder { priv handle: Option<DecoderHandle>, priv own: opus.decoder.Decoder }
 
-pub fn decoder() -> Decoder needs { Windows } fails { Trouble } {
-    let .Some(handle) = Windows.decoder_open() else { fail trouble("Windows has no Opus decoder") }
-    Decoder { handle }
+pub fn decoder() -> Decoder needs { Windows } {
+    let handle = Windows.decoder_open()
+    Decoder { handle, own: opus.decoder.create() }
 }
 
 /// Decodes one packet to samples between -1 and 1, left and right in turn.
-pub fn decode(d: Decoder, packet: [u8]) -> Vec<f32> needs { Windows } fails { Trouble } {
-    let out: Vec<f32> = Vec.filled(ROOM, 0.0)
-    let n = Windows.decode(d.handle, packet, mut out)
-    if n < 0 { fail trouble("Windows cannot decode a packet") }
-    out.slice(0, n.to_u64())
+pub fn decode(mut d: Decoder, packet: [u8]) -> Vec<f32> needs { Windows } fails { Trouble } {
+    if d.handle is .Some(handle) {
+        let out: Vec<f32> = Vec.filled(ROOM, 0.0)
+        let n = Windows.decode(handle, packet, mut out)
+        if n < 0 { fail trouble("Windows cannot decode a packet") }
+        return out.slice(0, n.to_u64())
+    }
+    opus.decoder.decode(mut d.own, packet) catch { opus.packet.Broken { why } => fail trouble("cannot decode a packet: $why") }
 }
 
 /// Forgets what came before, for a jump to another place.
-pub fn restart(d: Decoder) needs { Windows } { Windows.decoder_flush(d.handle) }
+pub fn restart(mut d: Decoder) needs { Windows } {
+    if d.handle is .Some(handle) { Windows.decoder_flush(handle) }
+    d.own = opus.decoder.create()
+}
 
 pub fn close_decoder(move d: Decoder) needs { Windows } {
-    let Decoder { handle } = move d
-    Windows.decoder_close(handle)
+    let Decoder { handle, own: _ } = move d
+    if handle is .Some(h) { Windows.decoder_close(h) }
 }
 
 /// The default sound output.

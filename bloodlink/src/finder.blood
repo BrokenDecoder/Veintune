@@ -31,7 +31,7 @@ priv fn from_youtube(v: voice.youtube.Video) -> bloodlink.engine.Song {
 /// What a search, or the address of a video or playlist, leads to. Live streams have no end and are left out.
 priv fn youtube_songs(words: str, count: u64) -> Vec<bloodlink.engine.Song> needs { http.Client } fails { music.Trouble } {
     let target = if voice.youtube.is_url(words) { words.clone() } else { "ytsearch$count:$words" }
-    let text = youtube.tool.list(target) catch { youtube.page.Trouble { why, .. } => fail music.Trouble { why: why.clone() } }
+    let text = bture.tool.list(target) catch { bture.page.Trouble { why, .. } => fail music.Trouble { why: why.clone() } }
     let page = voice.youtube.read_page(text.encode()) catch { _ => fail music.Trouble { why: "YouTube's answer cannot be read" } }
     [from_youtube(v) for v in page.videos if !v.is_live]
 }
@@ -198,6 +198,7 @@ priv fn place_of(j: bloodlink.engine.Job) -> bloodlink.engine.Place {
         .Find { place, .. } => place,
         .Fetch { song, .. } | .Replace { song, .. } => song.place,
         .Check { .. } => .Server,
+        .Region { .. } => .YouTube,
     }
 }
 
@@ -206,6 +207,12 @@ priv fn do_job(j: bloodlink.engine.Job, b: Bench, news: std.sync.Channel<bloodli
         .Find { ask, place, words, count, server } => {
             let told: bloodlink.engine.News = try { .Found { ask, songs: find(place, words, count, server)? } } catch {
                 music.Trouble { why } => .NotFound { ask, why: why.clone() },
+            }
+            let _ = news.send(told)
+        },
+        .Region { ask } => {
+            let told: bloodlink.engine.News = try { .Region { ask, country: bture.innertube.country()? } } catch {
+                bture.page.Trouble { why, .. } => .NotFound { ask, why: why.clone() },
             }
             let _ = news.send(told)
         },

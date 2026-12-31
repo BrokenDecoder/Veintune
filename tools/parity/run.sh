@@ -8,9 +8,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp -r "$here/gen.py" "$here/stubs" "$work/"
 mkdir "$work/port"
-cp -r "$root/spotdl/package.blood" "$root/spotdl/package.lock" "$root/spotdl/src" "$work/port/"
+cp -r "$root/dotdl/package.blood" "$root/dotdl/package.lock" "$root/dotdl/src" "$work/port/"
 cp "$here/compare.blood" "$work/port/src/main.blood"
 cd "$work"
 python gen.py "$root/upstream/spotify-downloader"
-(cd port && blood build --dev spotdl.main -o ../compare.exe)
+(cd port && blood build --dev dotdl.main -o ../compare.exe)
 ./compare.exe cases.json

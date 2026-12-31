@@ -34,10 +34,10 @@ priv fn heard(pcm: [f32]) -> (f64, f64) {
 }
 
 priv fn decoded(packets: [str]) -> Vec<f32> needs { speaker.Windows } fails { speaker.Trouble, std.Malformed } {
-    let d = speaker.decoder()?
+    let d = speaker.decoder()
     defer speaker.close_decoder(move d)
     let out: Vec<f32> = []
-    for p in packets { out.append_move(speaker.decode(d, std.enc.base64_decode_vec(std.bytes.of_str(p), .Standard)?)?) }
+    for p in packets { out.append_move(speaker.decode(mut d, std.enc.base64_decode_vec(std.bytes.of_str(p), .Standard)?)?) }
     out
 }
 
@@ -55,9 +55,9 @@ test "windows_decodes_both_kinds_of_opus" {
 
 test "no_packet_is_an_error" {
     provide { speaker.Native, speaker.Windows.Live } {
-        let d = speaker.decoder()?
+        let d = speaker.decoder()
         defer speaker.close_decoder(move d)
-        assert (try speaker.decode(d, [])).is_err()
+        assert (try speaker.decode(mut d, [])).is_err()
     }
 }
 
@@ -108,4 +108,16 @@ test "a_new_volume_comes_gradually" {
     for i in 1..960 { assert std.f64.abs((out[2 * i] - out[2 * i - 2]).to_f64()) < 0.001 }
     assert std.f64.abs(out[1918].to_f64() - 0.25) < 0.001
     assert std.f64.abs(speaker.loud.factor(-6.0206).to_f64() - 0.5) < 0.0001
+}
+
+test "packets_are_decoded_in_blood_where_the_system_has_no_decoder" {
+    provide { std.sys.Host, speaker.fake.Windows(.NoDecoder, 0) } {
+        let d = speaker.decoder()
+        // 20 ms of music with nothing in it.
+        let pcm = speaker.decode(mut d, [252u8]) catch { speaker.Trouble { .. } => [] }
+        assert pcm.len() == 1920
+        speaker.restart(mut d)
+        assert (try speaker.decode(mut d, [])) is .Err(_)
+        speaker.close_decoder(move d)
+    }
 }

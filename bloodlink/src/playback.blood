@@ -3,7 +3,7 @@
 namespace bloodlink.playback
 
 /// Sound kept ready ahead of the ear. Measured: 300 ms never ran dry on a busy computer, 40 ms did.
-const AHEAD_MS: u64 = 300
+const AHEAD_MS: u64 = 500
 /// Sound to collect after a slow source ran dry, so that it does not stutter from one bit to the next.
 const REFILL_MS: u64 = 2_000
 const FRAMES_PER_MS: u64 = 48

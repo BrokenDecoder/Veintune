@@ -1,0 +1,201 @@
+/// Command lines for yt-dlp and ffmpeg.
+namespace dotdl.convert
+
+/// Output formats and the ffmpeg codec options each one uses.
+const FORMATS: [(str, str); 6] = [
+    ("mp3", "-codec:a libmp3lame"), ("flac", "-codec:a flac -sample_fmt s16"), ("ogg", "-codec:a libvorbis"),
+    ("opus", "-codec:a libopus"), ("m4a", "-codec:a aac"), ("wav", "-codec:a pcm_s16le"),
+]
+
+/// One conversion.
+pub struct Job {
+    pub input: str
+    pub input_ext: str
+    pub output: str
+    pub format: str
+    pub bitrate: Option<str> = .None
+    pub extra: str = ""
+}
+
+/// Whether `format` can be written.
+pub fn is_format(format: str) -> bool { codec(format).is_some() }
+
+priv fn codec(format: str) -> Option<str> {
+    for i in 0..FORMATS.len() {
+        if FORMATS[i].0 == format { return .Some(FORMATS[i].1.clone()) }
+    }
+    .None
+}
+
+/// Splits `text` into arguments at spaces, keeping quoted parts whole.
+pub fn split_args(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let started = false
+    let quote: u32 = 0
+    for c in text.chars() {
+        let cp: u32 = c
+        if quote != 0 {
+            if cp == quote { quote = 0 } else { word.push_scalar(cp) }
+        } else if cp == '"' || cp == '\'' {
+            quote = cp
+            started = true
+        } else if std.text.is_whitespace(c) {
+            if started { out.push(word.clone()) }
+            word = ""
+            started = false
+        } else {
+            word.push_scalar(cp)
+            started = true
+        }
+    }
+    if started { out.push(word) }
+    out
+}
+
+priv fn is_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    !s.is_empty()
+}
+
+/// Codec options of `job`; the audio is copied when the container already fits.
+priv fn codec_args(job: Job) -> Vec<str> {
+    if job.format == "opus" && job.input_ext != "webm" { return ["-c:a", "libopus"] }
+    let fits = (job.format == "opus" && job.input_ext == "webm") || (job.format == "m4a" && job.input_ext == "m4a")
+    if fits && job.bitrate.is_none() && job.extra.is_empty() { return ["-vn", "-c:a", "copy"] }
+    (codec(job.format) ?? "").split(" ")
+}
+
+/// A path ffmpeg cannot mistake for an option.
+priv fn safe_path(path: str) -> str {
+    if path.starts_with("-") { return "./$path" }
+    path.clone()
+}
+
+/// The ffmpeg arguments of `job`, with the tags of `song` before the output path.
+pub fn ffmpeg_args(job: Job, song: dotdl.Song) -> Vec<str> {
+    let out: Vec<str> = ["-nostdin", "-y", "-i", safe_path(job.input), "-movflags", "+faststart", "-v", "error", "-nostats"]
+    for a in codec_args(job) { out.push(a.clone()) }
+    if job.bitrate is .Some(rate) {
+        out.push(if is_digits(rate) { "-q:a" } else { "-b:a" })
+        out.push(rate.clone())
+    }
+    for a in split_args(job.extra) { out.push(a.clone()) }
+    if job.format == "mp3" {
+        out.push("-id3v2_version")
+        out.push("3")
+    }
+    for tag in tags(song) {
+        out.push("-metadata")
+        out.push("${tag.0}=${tag.1}")
+    }
+    out.push(safe_path(job.output))
+    out
+}
+
+/// `n/total`, or just `n` without a total.
+priv fn position(n: Option<i64>, total: Option<i64>) -> str {
+    let .Some(at) = n else { return "" }
+    match total { .Some(t) => "$at/$t", .None => "$at" }
+}
+
+/// Upper-cases the first ASCII letter of every word.
+priv fn title_case(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let inside = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = std.text.is_ascii_alpha(b)
+        out.push_byte(if letter && !inside && b >= 'a' { b - 32 } else { b })
+        inside = letter || b >= 128
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Tag names and values for `song`, leaving out unknown ones.
+pub fn tags(song: dotdl.Song) -> Vec<(str, str)> {
+    let genre = match song.genres { .Some(g) => title_case(g.get_cloned(0) ?? ""), .None => "" }
+    let all: Vec<(str, str)> = [
+        ("title", song.name.clone()),
+        ("artist", std.text.join(song.artists, "/")),
+        ("album_artist", song.album_artist.clone() ?? song.artist.clone()),
+        ("album", song.album_name.clone() ?? ""),
+        ("date", song.date.clone() ?? ""),
+        ("genre", genre),
+        ("track", position(song.track_number, song.tracks_count)),
+        ("disc", position(song.disc_number, song.disc_count)),
+        ("encoded_by", song.publisher.clone() ?? ""),
+        ("copyright", song.copyright_text.clone() ?? ""),
+        ("ISRC", song.isrc.clone() ?? ""),
+        ("comment", song.download_url.clone() ?? ""),
+    ]
+    [t.clone() for t in all if !t.1.is_empty()]
+}
+
+const SEARCH_FIELDS: str = "%(.{id,title,duration,uploader,view_count})j"
+const DOWNLOAD_FIELDS: str = "after_move:%(.{id,ext,abr,filepath})j"
+
+/// yt-dlp arguments that list ten YouTube results for `query` as JSON lines.
+pub fn search_args(query: str) -> Vec<str> {
+    ["--quiet", "--no-warnings", "--skip-download", "--print", SEARCH_FIELDS.clone(), "--", "ytsearch10:$query"]
+}
+
+/// yt-dlp arguments that download `url` into `dir` and print what was written.
+pub fn download_args(url: str, dir: str, format: str, cookies: Option<str>) -> Vec<str> {
+    let wanted = match format {
+        "m4a" => "bestaudio[ext=m4a]/bestaudio/best",
+        "opus" => "bestaudio[ext=webm]/bestaudio/best",
+        _ => "bestaudio/best",
+    }
+    let out: Vec<str> = [
+        "--quiet", "--no-warnings", "--no-playlist", "--retries", "5", "-f", wanted.clone(),
+        "-o", "$dir/%(id)s.%(ext)s", "--no-simulate", "--print", DOWNLOAD_FIELDS.clone(),
+    ]
+    if cookies is .Some(file) {
+        out.push("--cookies")
+        out.push(file.clone())
+    }
+    out.push("--")
+    out.push(url.clone())
+    out
+}
+
+/// Reads the JSON lines `search_args` prints. Lines without an id are skipped.
+pub fn parse_results(text: str) -> Vec<dotdl.Result> fails { std.json.Bad } {
+    let out: Vec<dotdl.Result> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let entry = std.json.Value.parse(line)?
+        let id = dotdl.text_field(entry, "id") ?? ""
+        if id.is_empty() { continue }
+        let duration = match entry.get_view("duration") { .Some(d) => d.as_f64() ?? 0.0, .None => 0.0 }
+        out.push(dotdl.Result {
+            source: "YouTube", url: "https://www.youtube.com/watch?v=$id", result_id: id,
+            name: dotdl.text_field(entry, "title") ?? "", duration,
+            author: dotdl.text_field(entry, "uploader") ?? "",
+            views: std.num.max(dotdl.int_field(entry, "view_count") ?? 0, 0).to_u64(),
+        })
+    }
+    out
+}
+
+/// A finished yt-dlp download.
+pub struct Fetched { pub path: str, pub ext: str, pub bitrate: str }
+
+/// Reads the line `download_args` prints, or `.None` when nothing was downloaded.
+pub fn parse_fetched(text: str) -> Option<Fetched> fails { std.json.Bad } {
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let entry = std.json.Value.parse(line)?
+        let path = dotdl.text_field(entry, "filepath") ?? ""
+        if path.is_empty() { continue }
+        let rate = dotdl.int_field(entry, "abr") ?? 0
+        return .Some(Fetched {
+            path, ext: dotdl.text_field(entry, "ext") ?? "",
+            bitrate: if rate > 0 { "${rate}k" } else { "128k" },
+        })
+    }
+    .None
+}

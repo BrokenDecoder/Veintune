@@ -1,0 +1,90 @@
+/// The listener's own music: asks for a folder, remembers it and reads its songs, on a thread of its own.
+namespace veintune.shelf
+
+/// `c/folder.c`.
+pub shareable extern service Dialog {
+    fn pick(mut out: [u8]) -> i32 = "veintune_folder_pick"
+}
+
+pub enum Ask {
+    /// Reads the folder that was chosen another day.
+    Recall
+    /// Lets the listener choose a folder, then reads it.
+    Choose
+    /// Reads the folder again.
+    Read { folder: str }
+}
+
+pub enum Told {
+    /// The folder is being read.
+    Reading { folder: str }
+    Songs { folder: str, songs: Vec<bloodlink.engine.Song> }
+    /// No folder is known, or the listener kept the old one.
+    Nothing
+    Failed { why: str }
+}
+
+const MOST_PATH: u64 = 4_096
+const NOTE: str = "music-folder.txt"
+
+/// Pictures on this computer have this before their path, to tell them from addresses.
+pub const HERE: str = "file:"
+
+fn song(s: music.folder.Sound) -> bloodlink.engine.Song {
+    let cover = if s.cover.is_empty() { "" } else { "$HERE${s.cover}" }
+    bloodlink.engine.Song { place: .File, id: s.path.clone(), title: s.title.clone(), artist: s.artist.clone(), length_ms: s.length_ms, cover }
+}
+
+/// Keeps `folder` for the next time in the folder `home`. When that fails it only has to be chosen again.
+fn remember(home: str, folder: str) needs { std.sys.Fs } {
+    if home.is_empty() { return }
+    if !(std.sys.Fs.exists(home) ?? false) { std.sys.Fs.create_dir(home) ?? () }
+    std.sys.Fs.write_atomic("$home/$NOTE", std.bytes.of_str(folder).view_of()) ?? ()
+}
+
+fn recalled(home: str) -> str needs { std.sys.Fs } {
+    if home.is_empty() { return "" }
+    let text = std.sys.Fs.read_text("$home/$NOTE") catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    text.trim().clone()
+}
+
+/// The songs of `folder`; it gives up early once `is_off` says so.
+fn answer_until(folder: str, is_off: || -> bool) -> Told needs { std.sys.Fs } {
+    let found = music.folder.songs(folder, is_off) catch { std.sys.IoError { .. } => return .Failed { why: "The folder $folder cannot be opened." } }
+    let songs: Vec<bloodlink.engine.Song> = []
+    for s in found { songs.push(song(s)) }
+    .Songs { folder: folder.clone(), songs }
+}
+
+pub fn answer(folder: str) -> Told needs { std.sys.Fs } { answer_until(folder, || false) }
+
+priv fn read(folder: str, back: std.sync.Channel<Told>, asks: std.sync.Channel<Ask>) -> bool needs { std.sys.Fs } {
+    let _ = back.send(.Reading { folder: folder.clone() })
+    back.send(answer_until(folder, || asks.is_closed())).is_ok()
+}
+
+priv fn choose(home: str, back: std.sync.Channel<Told>, asks: std.sync.Channel<Ask>) -> bool needs { Dialog, std.sys.Fs } {
+    let out = Vec.filled(MOST_PATH, 0u8)
+    let n = Dialog.pick(mut out)
+    if n < 0 { return back.send(.Failed { why: "Windows could not ask for a folder." }).is_ok() }
+    if n == 0 { return back.send(.Nothing).is_ok() }
+    let folder = std.text.from_utf8_lossy(out.slice(0, n.to_u64())).replace("\\", "/")
+    remember(home, folder)
+    read(folder, back, asks)
+}
+
+/// Answers until `asks` is closed; meant to be forked. `home` is where the folder's name is kept.
+pub fn run(asks: std.sync.Channel<Ask>, back: std.sync.Channel<Told>, home: str) needs { Dialog, std.sys.Fs } {
+    loop {
+        let ask = asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let more = match ask {
+            .Recall => {
+                let folder = recalled(home)
+                if folder.is_empty() { back.send(.Nothing).is_ok() } else { read(folder, back, asks) }
+            }
+            .Choose => choose(home, back, asks)
+            .Read { folder } => read(folder, back, asks)
+        }
+        if !more { return }
+    }
+}

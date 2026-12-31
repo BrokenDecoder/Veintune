@@ -5,14 +5,14 @@
 | Source | https://github.com/lavalink-devs/Lavalink | https://github.com/spotDL/spotify-downloader |
 | Commit | `cb2b3b4ad3a302f2c0f511d5ec04788657e2d133` | `58ced9af69dce17d33ff280bafbcc917a9dba0aa` (v4.6.0) |
 | License | MIT | MIT |
-| Port | `lavalink/` | `spotdl/`, `spotdl-cli/` |
+| Port | `veinlink/` | `dotdl/`, `dotdl-cli/` |
 
 Compiler: Blood 0.0.27 (pre-alpha), Windows x64. No other platform was tried.
 `voice/`, `play/`, `speaker/`, `music/` and `bloodlink/` are new code, not ports.
 
 ## YouTube
 
-`youtube/` is ported from https://github.com/lavalink-devs/youtube-source, commit
+`bture/` is ported from https://github.com/lavalink-devs/youtube-source, commit
 `8fb197eb16f4eca260dd51e3e7c4daad7d777b46` (MIT). Its Java was read and rewritten, never run next to the port.
 
 **Works against the real YouTube** (31 December 2026): search, videos, playlists, mixes, reasons for
@@ -84,7 +84,7 @@ Audius songs for members only are passed over. Of the Archive, only entries whos
 searched; nobody checks that claim. The first MP3 of an entry plays, not the whole album. Neither service's
 terms of use could be read, so read them before publishing something with this.
 
-## spotDL
+## dotdl (from spotDL)
 
 **Matched.** `tools/parity/run.sh` runs upstream's own `matching.py`, `formatter.py`, `song.py` and
 `result.py` and the port on the same 3000 random cases (fixed seed): 0 score mismatches (1250 cases
@@ -113,12 +113,12 @@ web UI; `sync`; `meta`; SponsorBlock; config file; user login, liked songs and a
 stand-in program; the Spotify login reached the real service only with made-up credentials, which it refused.
 A Spotify token that runs out in a long run is replaced once per lookup; tested with a stand-in only.
 
-## Lavalink
+## Veinlink (from Lavalink)
 
 **Matched, by reading upstream and testing against its fixtures.** The encoded track format (upstream's
 sample decodes to upstream's JSON), all ten filters and their defaults, player updates and their
 error texts, the error body, `ready`/`stats`/`playerUpdate`/`event` messages, session resuming with
-queued events, handshake and password status codes. `lavalink/tests/e2e.py` checks the built server over
+queued events, handshake and password status codes. `veinlink/tests/e2e.py` checks the built server over
 real sockets from Python. **The original Java server was never run next to it**, so this is not a
 differential comparison.
 
@@ -204,11 +204,11 @@ private addresses; leave it off.
 `music.folder` walks the folder. WMA, AAC and WebM go by their file names. An MP3 of changing bit rate without a Xing
 or VBRI note gets a guessed length until it plays. Packed or encrypted ID3 frames are passed over, links to folders
 are not followed, and the folder is not watched: *Refresh* reads it again. Windows still decodes the
-sound of every format, and its own dialog (`bloodfy front/c/folder.c`) asks for the folder.
+sound of every format, and its own dialog (`veintune/c/folder.c`) asks for the folder.
 
-**Bloodfy.** The window is joined to the engine. Covers come from the addresses that the sources give, on three
-threads, and Windows (WIC, `bloodfy front/c/cover.c`) decodes them: there is no JPEG or PNG decoder in Blood here.
-At most 96 covers are kept, apart from those on show, and none on disk. `bloodfy.live_check` drives the window's
+**Veintune.** The window is joined to the engine. Covers come from the addresses that the sources give, on three
+threads, and Windows (WIC, `veintune/c/cover.c`) decodes them: there is no JPEG or PNG decoder in Blood here.
+At most 96 covers are kept, apart from those on show, and none on disk. `veintune.live_check` drives the window's
 state against the real sources, without a window or sound.
 
 **Skipping on YouTube.** Measured on 31 December 2026 with two videos: parts starting at 0 and 512 KiB are sent,

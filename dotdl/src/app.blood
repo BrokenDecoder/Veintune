@@ -1,0 +1,283 @@
+/// The `download`, `save` and `url` commands.
+namespace dotdl.app
+
+/// Search and download songs from a Spotify catalog with yt-dlp and ffmpeg.
+@derive(cli.Command)
+pub struct Options {
+    @cli.Command(positional: true, help: "download, save or url, then Spotify urls, search text or .spotdl files")
+    pub words: Vec<str>,
+    @cli.Command(help: "Output path template", default: "{artists} - {title}.{output-ext}")
+    pub output: str,
+    @cli.Command(help: "mp3, flac, ogg, opus, m4a or wav", default: "mp3")
+    pub format: str,
+    @cli.Command(help: "Such as 192k, a 0-9 quality, auto or disable", default: "128k")
+    pub bitrate: str,
+    @cli.Command(help: "Extra ffmpeg arguments", default: "")
+    pub ffmpeg_args: str,
+    @cli.Command(help: "ffmpeg program", default: "ffmpeg")
+    pub ffmpeg: str,
+    @cli.Command(help: "yt-dlp program", default: "yt-dlp")
+    pub yt_dlp: str,
+    @cli.Command(help: "Cookie file for yt-dlp")
+    pub cookie_file: Option<str>,
+    @cli.Command(help: "skip or force", default: "skip")
+    pub overwrite: str,
+    @cli.Command(help: "none, ascii or strict", default: "none")
+    pub restrict: str,
+    @cli.Command(help: "Longest file name", default: "255")
+    pub max_filename_length: u64,
+    @cli.Command(help: "Search text template")
+    pub search_query: Option<str>,
+    @cli.Command(help: "Take the first search result unchecked")
+    pub dont_filter_results: bool,
+    @cli.Command(help: "Write song data here; - is standard output")
+    pub save_file: Option<str>,
+    @cli.Command(help: "Write a playlist file")
+    pub m3u: Option<str>,
+    @cli.Command(help: "File of song urls to skip and extend")
+    pub archive: Option<str>,
+    @cli.Command(help: "Look up download urls while saving")
+    pub preload: bool,
+    @cli.Command(help: "Number songs by playlist position")
+    pub playlist_numbering: bool,
+    @cli.Command(help: "Skip explicit songs")
+    pub skip_explicit: bool,
+}
+
+/// A command that could not finish.
+pub struct AppError { reason: str }
+
+/// How one song ended.
+priv enum Outcome { Saved { path: str }, Skipped { path: Option<str> } }
+
+priv fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Runs `program` and answers its standard output.
+priv fn output_of(program: str, args: Vec<str>) -> str needs { dotdl.runner.Runner } fails { AppError } {
+    let done = dotdl.runner.Runner.run(program, args, []) catch { e => fail AppError { reason: "cannot run $program: $e" } }
+    if !(done.status is .Code(0)) { fail AppError { reason: "$program failed (${done.status}): ${dotdl.runner.last_line(done.stderr)}" } }
+    done.stdout.clone()
+}
+
+priv fn plan_of(o: Options) -> dotdl.file_name.Plan fails { AppError } {
+    let restrict: dotdl.file_name.Restrict = match o.restrict {
+        "none" => .None,
+        "ascii" => .Ascii,
+        "strict" => .Strict,
+        _ => fail AppError { reason: "--restrict must be none, ascii or strict" },
+    }
+    if !dotdl.convert.is_format(o.format) { fail AppError { reason: "unknown format: ${o.format}" } }
+    if o.overwrite != "skip" && o.overwrite != "force" { fail AppError { reason: "--overwrite must be skip or force" } }
+    if o.max_filename_length < 20 { fail AppError { reason: "--max-filename-length must be at least 20" } }
+    dotdl.file_name.Plan { template: o.output.clone(), ext: o.format.clone(), restrict, limit: o.max_filename_length }
+}
+
+/// The url of the recording that fits `song` best.
+pub fn find_url(song: dotdl.Song, o: Options) -> Option<str> needs { dotdl.runner.Runner } fails { AppError } {
+    let title = dotdl.names.song_title(song.name, song.artists)
+    let words = match o.search_query {
+        .Some(template) => dotdl.names.search_query(song, template, false, .None, true) catch { e => fail AppError { reason: e.reason.clone() } },
+        .None => std.text.lower(title),
+    }
+    let text = output_of(o.yt_dlp, dotdl.convert.search_args(words))?
+    let results = dotdl.convert.parse_results(text) catch { _ => fail AppError { reason: "yt-dlp printed invalid JSON" } }
+    if o.dont_filter_results {
+        if results.is_empty() { return .None }
+        return .Some(results[0].url.clone())
+    }
+    let against = if o.search_query.is_some() { words } else { title }
+    match dotdl.matching.pick_best(dotdl.matching.order_results(results, song, against)) {
+        .Some(best) => .Some(best.result.url.clone()),
+        .None => .None,
+    }
+}
+
+/// Downloads `url` into the temporary folder.
+priv fn fetch(url: str, o: Options) -> dotdl.convert.Fetched needs { dotdl.runner.Runner, std.sys.Env, std.sys.Fs } fails { AppError } {
+    let base = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
+    let dir = "${base.replace("\\", "/")}/dotdl-blood"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail AppError { reason: "cannot create $dir: $e" } }
+    let text = output_of(o.yt_dlp, dotdl.convert.download_args(url, dir, o.format, o.cookie_file))?
+    let got = dotdl.convert.parse_fetched(text) catch { _ => fail AppError { reason: "yt-dlp printed invalid JSON" } }
+    let .Some(file) = got else { fail AppError { reason: "yt-dlp downloaded nothing for $url" } }
+    file
+}
+
+/// Converts and tags a download, then removes it.
+priv fn convert(file: dotdl.convert.Fetched, path: str, song: dotdl.Song, o: Options) needs { dotdl.runner.Runner, std.sys.Fs } fails { AppError } {
+    let bitrate: Option<str> = match o.bitrate {
+        "disable" => .None,
+        "auto" => if file.ext == o.format { .None } else { .Some(file.bitrate.clone()) },
+        rate => .Some(rate.clone()),
+    }
+    let job = dotdl.convert.Job {
+        input: file.path.clone(), input_ext: file.ext.clone(), output: path.clone(), format: o.format.clone(),
+        bitrate, extra: o.ffmpeg_args.clone(),
+    }
+    let done = try output_of(o.ffmpeg, dotdl.convert.ffmpeg_args(job, song))
+    std.sys.Fs.remove(file.path) catch { e => fail AppError { reason: "cannot remove ${file.path}: $e" } }
+    if done is .Err(e) {
+        // A half-written file would be skipped as finished on the next run.
+        let _gone: Option<()> = try std.sys.Fs.remove(path)
+        fail AppError { reason: e.reason.clone() }
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { AppError } {
+    std.sys.Fs.exists(path) catch { e => fail AppError { reason: "cannot check $path: $e" } }
+}
+
+/// Downloads one song unless its file is already there.
+priv fn download_one(partial: dotdl.Song, o: Options, plan: dotdl.file_name.Plan) -> (dotdl.Song, Outcome) needs { dotdl.runner.Runner, dotdl.spotify.Catalog, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let song = dotdl.query.complete(partial) catch { e => fail AppError { reason: e.reason.clone() } }
+    let path = dotdl.file_name.create(song, plan) catch { e => fail AppError { reason: e.reason.clone() } }
+    if o.skip_explicit && song.explicit == .Some(true) {
+        note("Skipping explicit song: ${song.display_name()}")
+        return (song, .Skipped(.None))
+    }
+    if exists(path)? && o.overwrite == "skip" {
+        note("Skipping ${song.display_name()} (file already exists)")
+        return (song, .Skipped(.Some(path)))
+    }
+    let known = song.download_url.clone()
+    let url = if known.is_some() { known } else { find_url(song, o)? }
+    let .Some(source) = url else { fail AppError { reason: "no match found for ${song.display_name()}" } }
+    let parent = (try std.path.parent(path)).ok() ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) catch { e => fail AppError { reason: "cannot create $parent: $e" } } }
+    let done = dotdl.Song { download_url: .Some(source.clone()), ..song }
+    convert(fetch(source, o)?, path, done, o)?
+    note("Downloaded \"${done.display_name()}\": $source")
+    (done, .Saved(path))
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { AppError } {
+    let parent = (try std.path.parent(path)).ok() ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) catch { e => fail AppError { reason: "cannot create $parent: $e" } } }
+    std.sys.write_text(path, text) catch { e => fail AppError { reason: "cannot write $path: $e" } }
+}
+
+/// Song data as upstream writes it: indented by four spaces.
+priv fn save_text(songs: Vec<dotdl.Song>) -> str {
+    std.json.encode_pretty_with(songs, std.json.PrettyOptions { indent: 4 })
+}
+
+priv fn write_playlists(songs: Vec<dotdl.Song>, name: str, plan: dotdl.file_name.Plan) needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let files = dotdl.files.playlists(songs, name, plan) catch { e => fail AppError { reason: e.reason.clone() } }
+    if files.is_empty() { note("The playlist name uses {list} but no list was given; nothing was written") }
+    for f in files { write_text(f.path, f.content)? }
+}
+
+/// Songs of every query, and the number of queries that failed.
+priv fn gather(queries: Vec<str>, o: Options) -> (Vec<dotdl.Song>, u64) needs { dotdl.spotify.Catalog, std.sys.Fs, std.sys.Stdio } {
+    let songs: Vec<dotdl.Song> = []
+    let failed: u64 = 0
+    for q in queries {
+        note("Processing query: $q")
+        match try dotdl.query.resolve(q, o.playlist_numbering) {
+            .Ok(found) => { for s in found { songs.push(s.clone()) } },
+            .Err(e) => {
+                note("error: ${e.reason}")
+                failed += 1
+            },
+        }
+    }
+    (songs, failed)
+}
+
+priv fn read_archive(o: Options) -> Vec<str> needs { std.sys.Fs } fails { AppError } {
+    let .Some(path) = o.archive else { return [] }
+    if !exists(path)? { return [] }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail AppError { reason: "cannot read $path" } }
+    dotdl.files.parse_archive(text)
+}
+
+/// Downloads `songs`; answers how many failed.
+priv fn download(songs: Vec<dotdl.Song>, o: Options) -> u64 needs { dotdl.runner.Runner, dotdl.spotify.Catalog, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let plan = plan_of(o)?
+    let archive = read_archive(o)?
+    let failed: u64 = 0
+    let all: Vec<dotdl.Song> = []
+    let present: Vec<dotdl.Song> = []
+    for song in songs {
+        if archive.contains(song.url) && !song.url.is_empty() { continue }
+        match try download_one(song, o, plan) {
+            .Ok(done) => {
+                let kept = match done.1 { .Saved(_) => true, .Skipped(path) => path.is_some() }
+                all.push(done.0.clone())
+                if kept { present.push(done.0.clone()) }
+            },
+            .Err(e) => {
+                note("error: ${song.display_name()}: ${e.reason}")
+                failed += 1
+                all.push(song.clone())
+            },
+        }
+    }
+    if o.archive is .Some(path) {
+        for s in present { archive.push(s.url.clone()) }
+        write_text(path, dotdl.files.format_archive(archive))?
+    }
+    if o.m3u is .Some(name) { write_playlists(present, name, plan)? }
+    if o.save_file is .Some(path) { write_text(path, save_text(all))? }
+    failed
+}
+
+/// The url `find_url` finds. A failure is reported and counts as no match, so that one bad
+/// lookup does not lose the other songs.
+priv fn find_or_note(song: dotdl.Song, o: Options) -> Option<str> needs { dotdl.runner.Runner, std.sys.Stdio } {
+    match try find_url(song, o) {
+        .Ok(url) => {
+            if url.is_none() { note("error: no match found for ${song.display_name()}") }
+            url.clone()
+        },
+        .Err(e) => {
+            note("error: ${song.display_name()}: ${e.reason}")
+            .None
+        },
+    }
+}
+
+/// Writes the data of `songs`; answers how many could not be matched.
+priv fn save(songs: Vec<dotdl.Song>, o: Options) -> u64 needs { dotdl.runner.Runner, std.sys.Fs, std.sys.Stdio } fails { AppError, std.sys.IoError } {
+    let .Some(path) = o.save_file else { fail AppError { reason: "Save file is not specified" } }
+    let failed: u64 = 0
+    let out: Vec<dotdl.Song> = []
+    for song in songs {
+        let known = song.download_url.clone()
+        let url = if known.is_none() && o.preload { find_or_note(song, o) } else { known }
+        if o.preload && url.is_none() { failed += 1 }
+        out.push(dotdl.Song { download_url: url, ..song.clone() })
+    }
+    if path == "-" { std.sys.Stdio.write_out("${save_text(out)}\n")? } else { write_text(path, save_text(out))? }
+    if o.m3u is .Some(name) { write_playlists(songs, name, plan_of(o)?)? }
+    if path != "-" { note("Saved ${out.len()} songs to $path") }
+    failed
+}
+
+/// Prints the download url of each song; answers how many had none.
+priv fn print_urls(songs: Vec<dotdl.Song>, o: Options) -> u64 needs { dotdl.runner.Runner, std.sys.Stdio } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    for song in songs {
+        match find_or_note(song, o) {
+            .Some(url) => std.sys.Stdio.write_out("$url\n")?,
+            .None => failed += 1,
+        }
+    }
+    failed
+}
+
+/// Runs the command `o` asks for and answers the exit code: 1 when anything failed.
+pub fn run(o: Options) -> u8 needs { dotdl.runner.Runner, dotdl.spotify.Catalog, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError, std.sys.IoError } {
+    let first = o.words.get_cloned(0) ?? ""
+    let named = first == "download" || first == "save" || first == "url"
+    let queries = if named { o.words.slice(1, o.words.len()) } else { o.words.clone() }
+    if queries.is_empty() { fail AppError { reason: "nothing to do: give a query, or --help" } }
+    plan_of(o)?
+    let found = gather(queries, o)
+    let failed = match first {
+        "save" => save(found.0, o)?,
+        "url" => print_urls(found.0, o)?,
+        _ => download(found.0, o)?,
+    }
+    if found.1 + failed > 0 { 1 } else { 0 }
+}

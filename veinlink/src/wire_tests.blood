@@ -1,0 +1,119 @@
+namespace veinlink.wire_tests
+
+priv fn at(ms: u64) -> veinlink.player.Now { veinlink.player.Now { mono: ms, wall: 0 } }
+
+priv fn node() -> veinlink.node.Node {
+    veinlink.node.create(veinlink.config.Config {
+        address: "", port: 0, password: "pw", update_seconds: 5, disabled_filters: [],
+        sources: veinlink.sources_tests.settings(), insecure_voice: false,
+    }, 0)
+}
+
+priv fn fresh() -> veinlink.wire.Fresh {
+    veinlink.wire.Fresh { session: "abcdefgh01234567", date: http.date_header(std.time.Timestamp { ns: 0 }) }
+}
+
+/// Feeds `text` to `c` and returns everything it wants to send.
+priv fn feed(mut c: veinlink.wire.Conn, mut n: veinlink.node.Node, text: str) -> str fails { std.Malformed } {
+    c.rx.push_str(text)
+    let _ = veinlink.wire.receive(mut c, mut n, fresh(), at(0))
+    let out = c.tx.to_str()?
+    c.tx.clear()
+    out
+}
+
+priv fn hello(headers: str) -> str {
+    "GET /v4/websocket HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n$headers\r\n"
+}
+
+test "wire_answers_pipelined_and_split_requests" {
+    let c = veinlink.wire.accept(1, at(0))
+    let n = node()
+    let get = "GET /version HTTP/1.1\r\nHost: x\r\nAuthorization: pw\r\n\r\n"
+    assert feed(mut c, mut n, get[0..20])? == ""
+    let out = feed(mut c, mut n, "${get[20..get.len()]}$get")?
+    assert out.split("HTTP/1.1 200").len() == 3 && out.contains("Lavalink-Api-Version: 4\r\n") && out.contains(veinlink.api.VERSION)
+    assert !c.closing
+}
+
+test "wire_reads_bodies_and_refuses_chunks" {
+    let c = veinlink.wire.accept(1, at(0))
+    let n = node()
+    let post = "POST /v4/decodetracks HTTP/1.1\r\nHost: x\r\nAuthorization: pw\r\nContent-Length: 2\r\n\r\n[]"
+    assert feed(mut c, mut n, post)?.contains("No tracks to decode provided")
+    let chunked = "POST /v4/decodetracks HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n0\r\n\r\n"
+    assert feed(mut c, mut n, chunked)?.starts_with("HTTP/1.1 501")
+    assert c.closing
+}
+
+// The accept key is the example of RFC 6455, section 1.3.
+test "wire_opens_a_session" {
+    let c = veinlink.wire.accept(1, at(0))
+    let n = node()
+    let out = feed(mut c, mut n, hello("Authorization: pw\r\nUser-Id: 12\r\nSession-Id: gone\r\n"))?
+    assert out.starts_with("HTTP/1.1 101") && out.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert out.contains("Session-Resumed: false\r\n") && out.contains("Lavalink-Api-Version: 4\r\n")
+    veinlink.wire.send(mut c, veinlink.node.drain(mut n, 1))
+    let bytes = c.tx.view_of()
+    assert bytes[0] == 0x81 && bytes[1].to_u64() == bytes.len - 2
+}
+
+test "wire_refuses_bad_handshakes" {
+    for given in [("User-Id: 12\r\n", "401"), ("Authorization: pw\r\n", "400"), ("Authorization: pw\r\nUser-Id: 0\r\n", "400")] {
+        let c = veinlink.wire.accept(1, at(0))
+        let n = node()
+        assert feed(mut c, mut n, hello(given.0))?.starts_with("HTTP/1.1 ${given.1}")
+        assert n.sessions.is_empty() && c.closing
+    }
+    let c = veinlink.wire.accept(1, at(0))
+    let n = node()
+    c.rx.push_str(hello("Authorization: pw\r\nUser-Id: bot\r\n"))
+    let _ = veinlink.wire.receive(mut c, mut n, fresh(), at(0))
+    assert c.closing && n.sessions.is_empty()
+}
+
+test "wire_answers_ping_and_close_only_when_masked" {
+    let c = veinlink.wire.accept(1, at(0))
+    let n = node()
+    let _ = feed(mut c, mut n, hello("Authorization: pw\r\nUser-Id: 12\r\n"))?
+    let mask: [u8; 4] = [1, 2, 3, 4]
+    http.ws_encode_frame_into(mut c.rx, true, http.WS_OPCODE_TEXT, std.bytes.of_str("ignored"), .Some(mask))
+    http.ws_encode_frame_into(mut c.rx, true, http.WS_OPCODE_PING, std.bytes.of_str("hi"), .Some(mask))
+    let _ = veinlink.wire.receive(mut c, mut n, fresh(), at(0))
+    assert std.enc.hex_str(c.tx) == "8a026869" && !c.closing
+    c.tx.clear()
+    http.ws_encode_frame_into(mut c.rx, true, http.WS_OPCODE_PING, std.bytes.of_str("hi"), .None)
+    let _ = veinlink.wire.receive(mut c, mut n, fresh(), at(0))
+    assert std.enc.hex_str(c.tx) == "880203ea" && c.closing
+}
+
+test "wire_drops_quiet_connections" {
+    let c = veinlink.wire.accept(1, at(0))
+    assert !veinlink.wire.is_stale(c, at(60_000)) && veinlink.wire.is_stale(c, at(60_001))
+    c.socket = true
+    assert !veinlink.wire.is_stale(c, at(90_000))
+}
+
+// A client that keeps sending after the server decided to close must not fill memory.
+test "wire_forgets_what_comes_after_closing" {
+    let c = veinlink.wire.accept(1, at(0))
+    let n = node()
+    c.closing = true
+    c.rx.push_str("more")
+    let _ = veinlink.wire.receive(mut c, mut n, fresh(), at(70_000))
+    assert c.rx.len() == 0 && veinlink.wire.is_stale(c, at(70_000))
+}
+
+test "wire_holds_later_requests_while_one_waits" {
+    let c = veinlink.wire.accept(3, at(0))
+    let n = node()
+    let load = "GET /v4/loadtracks?identifier=x HTTP/1.1\r\nHost: x\r\nAuthorization: pw\r\n\r\n"
+    let next = "GET /version HTTP/1.1\r\nHost: x\r\nAuthorization: pw\r\n\r\n"
+    assert feed(mut c, mut n, "$load$next")? == ""
+    assert c.asks.len() == 1 && !veinlink.wire.is_stale(c, at(999_999))
+    let log = veinlink.wire.resolve(mut c, mut n, .Nothing, fresh(), at(1))
+    assert log.len() == 2
+    let out = c.tx.to_str()?
+    let first = out.find("loadType")?
+    assert first < out.find(veinlink.api.VERSION)?
+}

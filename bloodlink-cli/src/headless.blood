@@ -27,6 +27,7 @@ priv fn follow(orders: std.sync.Channel<bloodlink.engine.Order>, news: std.sync.
     loop {
         let n = news.recv() catch { std.sync.ChannelClosed { .. } => return 1 }
         match n {
+            .Region { .. } => {},
             .Found { songs, .. } => {
                 std.sys.Stdio.eprintln("found ${songs.len()}")
                 if songs.is_empty() { return 1 }
@@ -65,7 +66,7 @@ priv fn server() -> Option<music.subsonic.Server> needs { std.sys.Env, std.sys.C
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, speaker.Native, speaker.Windows.Live, http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let args = std.os.args()
-        if args.len() > 1 && args[0] == "youtube" && args[1].starts_with("--") { return youtube.tool.run(args.slice(1, args.len())) }
+        if args.len() > 1 && args[0] == "youtube" && args[1].starts_with("--") { return bture.tool.run(args.slice(1, args.len())) }
         let here = std.sys.Process.self_path() catch {
             e => {
                 std.sys.Stdio.eprintln("cannot find this program: $e")

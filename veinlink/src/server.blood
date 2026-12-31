@@ -1,0 +1,308 @@
+/// The sockets: one thread, one readiness queue, every socket non-blocking. Voice calls and track
+/// lookups run on threads of their own and are reached through channels.
+namespace veinlink.server
+
+/// The listener's token; connection ids count up from 1.
+const LISTENER: u64 = 0
+/// Longest wait between looks at the timers.
+const TICK_NS: u64 = 100_000_000
+/// The same while voice calls run, so that a queue moves on without a gap.
+const BUSY_TICK_NS: u64 = 20_000_000
+/// Threads that look tracks up, and most voice calls at once. Together they stay under the 254
+/// threads that Blood's pool grants on small machines.
+const LOADERS: u64 = 4
+const MAX_CALLS: u64 = 200
+const READ_BYTES: u64 = 65_536
+const NS_PER_MS: u64 = 1_000_000
+/// Most connections held at once.
+const MAX_CONNECTIONS: u64 = 4096
+const ID_LENGTH: u64 = 16
+const ID_LETTERS: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+/// An open socket. It is held by its raw descriptor because `std.os.Fd` cannot be kept in a map.
+priv struct Client { fd: i32, wire: veinlink.wire.Conn }
+
+priv struct State {
+    node: veinlink.node.Node,
+    clients: Map<u64, Client>,
+    next: u64,
+    calls: veinlink.calls.Calls,
+}
+
+/// What a socket call did.
+@derive(Copy)
+priv enum Step { Moved { n: u64 }, Blocked, Gone }
+
+priv fn step_of(e: std.sys.IoError) -> Step {
+    if e.kind is .WouldBlock || e.is_interrupted() { .Blocked } else { .Gone }
+}
+
+/// Reads both clocks.
+pub fn now() -> veinlink.player.Now needs { std.sys.Clock } {
+    veinlink.player.Now { mono: std.sys.Clock.now() / NS_PER_MS, wall: std.sys.Clock.wall().ns / 1_000_000 }
+}
+
+/// Sixteen random letters and digits. Bytes that would favour some letters are thrown away.
+priv fn session_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let letters = ID_LETTERS.len()
+    let fair = 256 - 256 % letters
+    let out = ""
+    while out.len() < ID_LENGTH {
+        for b in std.sys.Random.bytes(ID_LENGTH * 2)? {
+            if b.to_u64() >= fair || out.len() == ID_LENGTH { continue }
+            let i = b.to_u64() % letters
+            out.push(ID_LETTERS[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, writing: bool) -> bool needs { std.sys.Poll } {
+    let read = std.sys.Interest.of(.Readable)
+    let interest = if writing { read.with(.Writable) } else { read }
+    let t = std.sys.Token { raw: token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, t, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => try {
+            std.sys.Poll.register(mut poll, fd, t, interest)?
+            true
+        } catch { std.sys.IoError { kind: _, path: _ } => false },
+    }
+}
+
+priv fn read(mut c: Client) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut c.wire.rx, READ_BYTES)?
+        if n == 0 { .Gone } else { .Moved(n) }
+    } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Sends what it can of `c.wire.tx`; `false` when the socket is gone.
+priv fn flush(mut c: Client) -> bool needs { std.sys.Net } {
+    while c.wire.tx.len() > 0 {
+        let f = std.os.from_raw(c.fd)
+        let sent: Step = try { .Moved(std.sys.Net.send_from(f, c.wire.tx, 0)?) } catch { e => step_of(e) }
+        let _ = std.os.into_raw(move f)
+        match sent {
+            .Moved(n) => c.wire.tx.consume(n),
+            .Blocked => return true,
+            .Gone => return false,
+        }
+    }
+    true
+}
+
+priv fn drop_client(mut s: State, mut poll: std.sys.Poller, id: u64, fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+    veinlink.node.lost(mut s.node, id, now())
+}
+
+/// Sends what is queued for `c`, then keeps it or closes it.
+priv fn settle(mut s: State, mut poll: std.sys.Poller, id: u64, move c: Client) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if c.wire.socket { veinlink.wire.send(mut c.wire, veinlink.node.drain(mut s.node, id)) }
+    let open = flush(mut c) && !(c.wire.closing && c.wire.tx.len() == 0) && !veinlink.wire.is_stale(c.wire, now())
+    if open && watch(mut poll, c.fd, id, c.wire.tx.len() > 0) {
+        s.clients.insert(id, move c)
+    } else {
+        drop_client(mut s, mut poll, id, c.fd)
+    }
+}
+
+priv fn accept_all(mut s: State, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    loop {
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { kind: _, path: _ } => .None }
+        match move next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                let id = s.next
+                s.next += 1
+                if s.clients.len() < MAX_CONNECTIONS && watch(mut poll, fd, id, false) {
+                    s.clients.insert(id, Client { fd: fd, wire: veinlink.wire.accept(id, now()) })
+                } else {
+                    let f = std.os.from_raw(fd)
+                    std.sys.Net.close_quiet(move f)
+                }
+            },
+        }
+    }
+}
+
+priv fn on_client(mut s: State, mut poll: std.sys.Poller, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
+    let id = ev.token.raw
+    let .Some(c) = s.clients.remove(id) else { return }
+    if ev.readable || ev.hangup || ev.error {
+        match read(mut c) {
+            .Gone => {
+                drop_client(mut s, mut poll, id, c.fd)
+                return
+            },
+            .Blocked => {},
+            .Moved(_) => {
+                let fresh = veinlink.wire.Fresh { session: session_id()?, date: http.date_header(std.sys.Clock.wall()) }
+                for line in veinlink.wire.receive(mut c.wire, mut s.node, fresh, now()) { std.sys.Stdio.eprintln(line) }
+            },
+        }
+    }
+    settle(mut s, mut poll, id, move c)
+}
+
+/// Passes on what other threads found out, and gives them what to do next. Answers how many new
+/// voice calls wait for a thread.
+priv fn exchange(
+    mut s: State, asks: std.sync.Channel<veinlink.loader.Ask>, told: std.sync.Channel<veinlink.loader.Told>,
+    jobs: std.sync.Channel<voice.call.Job>, news: std.sync.Channel<voice.call.Message>,
+) -> u64 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
+    let answers: Vec<veinlink.loader.Told> = []
+    told.drain(mut answers)
+    for t in answers {
+        match t {
+            .Loaded { conn, found } => finish_load(mut s, conn, found)?,
+            .Opened { call, serial, source } => veinlink.node.opened(mut s.node, call, serial, .Ok(source.clone())),
+            .Unplayable { call, serial, why } => veinlink.node.opened(mut s.node, call, serial, .Err(veinlink.sources.Trouble { why: why.clone() })),
+        }
+    }
+    let reports: Vec<voice.call.Message> = []
+    news.drain(mut reports)
+    for m in reports {
+        if m.report is .Note { why } { std.sys.Stdio.eprintln("voice call ${m.call}: $why") }
+        veinlink.node.hear(mut s.node, m)
+    }
+    let questions = veinlink.node.take_asks(mut s.node)
+    for id in s.clients.keys() {
+        let .Some(c) = s.clients.remove(id) else { continue }
+        questions.append_move(std.mem.take(mut c.wire.asks))
+        s.clients.insert(id, move c)
+    }
+    for q in questions { let _ = asks.send(q.clone()) }
+    let started = veinlink.calls.dispatch(mut s.calls, mut s.node, jobs, MAX_CALLS)
+    veinlink.calls.sweep(mut s.calls, s.node)
+    started
+}
+
+/// Answers the request that waited for `found`; its client may have gone.
+priv fn finish_load(mut s: State, conn: u64, found: veinlink.sources.Found) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno } {
+    let .Some(c) = s.clients.remove(conn) else { return }
+    let fresh = veinlink.wire.Fresh { session: session_id()?, date: http.date_header(std.sys.Clock.wall()) }
+    for line in veinlink.wire.resolve(mut c.wire, mut s.node, found, fresh, now()) { std.sys.Stdio.eprintln(line) }
+    s.clients.insert(conn, move c)
+}
+
+/// Runs the timers, then hands every connection what they produced.
+priv fn on_tick(mut s: State, mut poll: std.sys.Poller, cores: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let used = std.perf.rss_bytes() ?? 0
+    s.node.usage = veinlink.node.Usage { memory_used: used, memory_peak: std.perf.peak_rss_bytes() ?? used, cores: cores }
+    veinlink.node.tick(mut s.node, now())
+    for id in s.clients.keys() {
+        let .Some(c) = s.clients.remove(id) else { continue }
+        settle(mut s, mut poll, id, move c)
+    }
+}
+
+priv fn core_count() -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "1"
+    std.num.parse_u64(text) catch {
+        std.Malformed { at: _ } => 1,
+        std.Overflow {} => 1,
+    }
+}
+
+/// One round: waits for sockets, serves them, and exchanges news with the other threads. Answers how
+/// many new voice calls wait for a thread.
+priv fn turn(
+    mut s: State, mut poll: std.sys.Poller, listener: std.os.Fd, cores: u64,
+    asks: std.sync.Channel<veinlink.loader.Ask>, told: std.sync.Channel<veinlink.loader.Told>,
+    jobs: std.sync.Channel<voice.call.Job>, news: std.sync.Channel<voice.call.Message>,
+) -> u64 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        let ready: Vec<std.sys.PollEvent> = []
+        let wait = if s.calls.desks.len() > 0 { BUSY_TICK_NS } else { TICK_NS }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait))?
+        for ev in ready {
+            if ev.token.raw == LISTENER { accept_all(mut s, mut poll, listener) } else { on_client(mut s, mut poll, ev)? }
+        }
+        let started = exchange(mut s, asks, told, jobs, news)?
+        on_tick(mut s, mut poll, cores)
+        started
+    } catch {
+        std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "" },
+        _ => ?,
+    }
+}
+
+/// Forgets the threads that are done.
+priv fn reap(mut threads: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    let i: u64 = 0
+    while i < threads.len() {
+        if !std.tasks.Task.is_finished(threads[i]) {
+            i += 1
+            continue
+        }
+        let done = threads.swap_remove(i) catch { std.NotFound { .. } => return }
+        std.tasks.Task.join_ok(move done)
+    }
+}
+
+/// Serves until something fails, and answers what. New voice calls get their threads here.
+priv fn run(
+    mut s: State, mut poll: std.sys.Poller, listener: std.os.Fd,
+    asks: std.sync.Channel<veinlink.loader.Ask>, told: std.sync.Channel<veinlink.loader.Told>,
+    jobs: std.sync.Channel<voice.call.Job>, news: std.sync.Channel<voice.call.Message>,
+) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let cores = core_count()
+    let local = s.node.config.insecure_voice
+    let sources = s.node.config.sources.clone()
+    let own_env = dotdl.runner.own_env()
+    let failure = std.sys.IoError { kind: .Other { code: 0 }, path: "" }
+    scope {
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..LOADERS { threads.push_linear(fork { veinlink.loader.work(asks, told, sources, own_env) }) }
+        loop {
+            match try turn(mut s, mut poll, listener, cores, asks, told, jobs, news) {
+                .Ok(0) => {},
+                .Ok(started) => {
+                    reap(mut threads)
+                    for _ in 0..started { threads.push_linear(fork { voice.call.work(jobs, news, local) }) }
+                },
+                .Err(e) => {
+                    failure = e.clone()
+                    break
+                },
+            }
+        }
+        threads.drain_with { move t => std.tasks.Task.cancel(move t) }
+    }
+    failure
+}
+
+/// Listens where `config` says and serves until waiting fails.
+pub fn serve(move config: veinlink.config.Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let address = std.sys.SocketAddr.parse_ip(config.address, config.port)?
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.eprintln("Lavalink is ready to accept connections on ${config.address}:$port")
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let s = State { node: veinlink.node.create(config, now().mono), clients: Map.new(), next: 1, calls: veinlink.calls.create() }
+    let asks: std.sync.Channel<veinlink.loader.Ask> = std.sync.Channel.unbounded()
+    let told: std.sync.Channel<veinlink.loader.Told> = std.sync.Channel.unbounded()
+    let jobs: std.sync.Channel<voice.call.Job> = std.sync.Channel.unbounded()
+    let news: std.sync.Channel<voice.call.Message> = std.sync.Channel.unbounded()
+    let ended = run(mut s, mut poll, listener, asks, told, jobs, news)
+    let State { calls, .. } = move s
+    veinlink.calls.close(move calls)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move told)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.close_drain(move jobs) { move job => voice.call.turn_down(move job) }
+    fail ended
+}

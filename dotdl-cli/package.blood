@@ -1,0 +1,6 @@
+Package {
+    name: "dotdl_cli"
+    version: "0.1.0"
+    entry: "dotdl_cli.main"
+    deps: [Dep { name: "dotdl", source: .Path { path: "../dotdl" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio] }]
+}

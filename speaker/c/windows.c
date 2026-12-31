@@ -154,12 +154,27 @@ int64_t bl_decode(Decoder *d, const uint8_t *packet, size_t len, float *out, siz
 
 typedef struct { HWAVEOUT wave; WAVEHDR blocks[BLOCKS]; } Output;
 
+/* Windows slows down a program whose window is not in use, which would break up the sound. This asks it
+ * not to, and puts the thread that feeds the device ahead of ordinary work. Where Windows is too old
+ * for this, playing goes on as before. */
+static void keep_up(void) {
+    PROCESS_POWER_THROTTLING_STATE state = {PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0, 0};
+    /* 0x4 is "ignore timer resolution", which older headers do not name. */
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | 0x4;
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state)) {
+        state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+}
+
 /* NULL when there is nothing to play on. */
 Output *bl_output_open(void) {
     Output *o = calloc(1, sizeof *o);
     if (!o) return NULL;
     WAVEFORMATEX f = {WAVE_FORMAT_IEEE_FLOAT, CHANNELS, RATE, RATE * 4 * CHANNELS, 4 * CHANNELS, 32, 0};
     if (waveOutOpen(&o->wave, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) { free(o); return NULL; }
+    keep_up();
     return o;
 }
 

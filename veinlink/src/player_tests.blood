@@ -1,0 +1,116 @@
+namespace veinlink.player_tests
+
+priv fn at(ms: u64) -> veinlink.player.Now { veinlink.player.Now { mono: ms, wall: 1000 } }
+
+priv fn update(text: str) -> veinlink.update.Player fails { std.json.Bad, veinlink.fields.Invalid } {
+    let off: Vec<str> = ["karaoke"]
+    veinlink.update.player(std.json.Value.parse(text)?, off)?
+}
+
+priv fn refusal(text: str) -> str {
+    try {
+        update(text)?
+        "accepted"
+    } catch {
+        veinlink.fields.Invalid { message } => message,
+        std.json.Bad { .. } => "not JSON",
+    }
+}
+
+test "update_messages_match_upstream" {
+    assert refusal("{\"track\":{},\"identifier\":\"x\"}") == "Cannot specify both track and encodedTrack/identifier"
+    assert refusal("{\"track\":{\"encoded\":\"\",\"identifier\":\"\"}}") == "Cannot specify both encodedTrack and identifier"
+    assert refusal("{\"encodedTrack\":null,\"identifier\":\"\"}") == "Cannot specify both encodedTrack and identifier"
+    assert refusal("{\"filters\":{\"karaoke\":{}}}") == "Following filters are disabled in the config: karaoke"
+    assert refusal("{\"endTime\":0}") == "End time must be greater than 0"
+    assert refusal("{\"voice\":{\"token\":\"a\",\"endpoint\":\"b\",\"sessionId\":\"c\",\"channelId\":null}}")
+        == "token, endpoint, sessionId and channelId must be provided in voice state"
+}
+
+test "update_leaves_out_what_was_omitted" {
+    let u = update("{}")?
+    assert u.play is .Keep && u.position.is_none() && u.end_time.is_none() && u.volume.is_none()
+    assert u.paused.is_none() && u.filters.is_none() && u.voice.is_none() && u.user_data.is_none()
+    assert update("{\"track\":{\"encoded\":null}}")?.play is .Stop
+    assert refusal("{\"volume\":null}") != "accepted"
+    assert refusal("{\"volume\":3000000000}") != "accepted"
+    assert refusal("[]") != "accepted"
+}
+
+test "player_replaces_seeks_and_finishes" {
+    let p = veinlink.player.create(42, 1)
+    let t = veinlink.track.decode(veinlink.track_tests.SAMPLE)?
+    let out: Vec<str> = []
+    veinlink.player.play(mut p, t.clone(), .None, at(0), mut out)
+    veinlink.player.play(mut p, t.clone(), .Some(5000), at(0), mut out)
+    assert out.len() == 5
+    assert out[0].contains("TrackStartEvent") && out[1].contains("playerUpdate")
+    assert out[2].contains("\"reason\":\"replaced\"") && out[3].contains("TrackStartEvent")
+    out.clear()
+    veinlink.player.adjust(mut p, update("{\"position\":4000,\"paused\":true}")?, at(0), mut out)
+    assert out.len() == 1 && out[0].contains("\"position\":4000")
+    assert p.paused && !veinlink.player.is_playing(p)
+    veinlink.player.adjust(mut p, update("{\"position\":6000}")?, at(0), mut out)
+    assert out.len() == 3 && out[2].contains("\"reason\":\"finished\"") && p.track.is_none()
+}
+
+test "player_ignores_an_end_already_passed" {
+    let p = veinlink.player.create(1, 1)
+    let t = veinlink.track.decode(veinlink.track_tests.SAMPLE)?
+    let out: Vec<str> = []
+    veinlink.player.play(mut p, t, .Some(5000), at(0), mut out)
+    veinlink.player.adjust(mut p, update("{\"position\":6000,\"endTime\":5500}")?, at(0), mut out)
+    assert p.track.is_some() && p.end_time.is_none()
+}
+
+test "player_clamps_volume_and_times_updates" {
+    let p = veinlink.player.create(1, 1)
+    let out: Vec<str> = []
+    veinlink.player.configure(mut p, update("{\"volume\":5000,\"filters\":{\"volume\":0.5}}")?, at(0), mut out)
+    assert p.volume == 1000 && out.len() == 1
+    assert p.orders[0] is .Tone { settings } && settings.percent == 1000 && settings.filters.volume == 0.5
+    assert !veinlink.player.take_due(mut p, at(9), 5000)
+    veinlink.player.play(mut p, veinlink.track.decode(veinlink.track_tests.SAMPLE)?, .None, at(10), mut out)
+    assert veinlink.player.take_due(mut p, at(10), 5000)
+    assert !veinlink.player.take_due(mut p, at(5009), 5000)
+    assert veinlink.player.take_due(mut p, at(5010), 5000)
+}
+
+priv fn state(track: u64, ms: u64) -> voice.call.Report { .State { track, position_ms: ms, connected: true, ping_ms: 5 } }
+
+test "player_follows_its_call" {
+    let p = veinlink.player.create(42, 1)
+    let out: Vec<str> = []
+    veinlink.player.play(mut p, veinlink.track.decode(veinlink.track_tests.SAMPLE)?, .Some(9000), at(0), mut out)
+    assert veinlink.player.take_wanted(mut p).is_some() && veinlink.player.take_wanted(mut p).is_none()
+    let source: voice.source.Source = .File { path: "a" }
+    // Sound for an earlier track comes too late.
+    veinlink.player.opened(mut p, p.serial - 1, source)
+    assert p.pending
+    veinlink.player.opened(mut p, p.serial, source)
+    let orders = std.mem.take(mut p.orders)
+    assert orders[orders.len() - 1] is .Play { track } && track.end_ms == .Some(9000) && !track.paused
+    veinlink.player.hear(mut p, state(p.serial, 1234), mut out)
+    veinlink.player.hear(mut p, state(p.serial + 1, 7), mut out)
+    assert p.connected && p.track is .Some(t) && t.position == 1234
+    out.clear()
+    veinlink.player.hear(mut p, .Stuck { track: p.serial }, mut out)
+    veinlink.player.hear(mut p, .Closed { code: 4014, reason: "Disconnected.", by_remote: true }, mut out)
+    veinlink.player.hear(mut p, .Failed { track: p.serial, why: "gone" }, mut out)
+    assert out[0].contains("\"thresholdMs\":10000")
+    assert out[1] == "{\"op\":\"event\",\"type\":\"WebSocketClosedEvent\",\"guildId\":\"42\",\"code\":4014,\"reason\":\"Disconnected.\",\"byRemote\":true}"
+    assert out[2].contains("TrackExceptionEvent") && out[2].contains("\"message\":\"gone\"")
+    assert out[3].contains("\"reason\":\"loadFailed\"")
+    assert out.len() == 4 && p.track.is_none() && !p.connected
+}
+
+test "player_ends_when_its_call_says_so" {
+    let p = veinlink.player.create(42, 1)
+    let out: Vec<str> = []
+    veinlink.player.play(mut p, veinlink.track.decode(veinlink.track_tests.SAMPLE)?, .None, at(0), mut out)
+    out.clear()
+    veinlink.player.hear(mut p, .Finished { track: p.serial - 1 }, mut out)
+    assert out.is_empty()
+    veinlink.player.hear(mut p, .Finished { track: p.serial }, mut out)
+    assert out.len() == 1 && out[0].contains("\"reason\":\"finished\"")
+}

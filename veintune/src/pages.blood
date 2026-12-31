@@ -1,0 +1,486 @@
+/// The middle of the window, one function for each page.
+namespace veintune.pages
+
+const GENRE_W: f32 = 140.0
+const GENRE_GAP: f32 = 12.0
+const ARTIST_W: f32 = 132.0
+const FEATURED: u64 = 3
+const FEATURED_H: f32 = 172.0
+const PAD: f32 = 24.0
+const COVER_W: f32 = 132.0
+
+priv fn songs(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, which: Vec<u64>, queued: bool, p: serumui.Palette) {
+    let levels = veintune.model.levels(s)
+    v.col("songs", ui.Box { gap: 6.0 }) { mut v =>
+        for at in 0..which.len() {
+            let i = which[at]
+            let t = s.tracks[i]
+            let row = serumui.components.TrackRow {
+                title: t.title.clone()
+                artist: t.artist.clone()
+                time: veintune.look.clock(t.length_ms)
+                art: i
+                picture: veintune.model.picture(s, i)
+                liked: s.liked.contains(i)
+                current: !queued && s.current == .Some(i)
+                levels
+                queued
+            }
+            serumui.components.track_row(
+                mut v, at, row, p, if queued { .PlayQueued(at) } else { .Play(i) }, .Like(i)
+                if queued { .Dequeue(at) } else { .Enqueue(i) }
+            )
+        }
+    }
+}
+
+priv fn nothing(mut v: ui.View<veintune.model.Msg>, words: str, detail: str, label: str, p: serumui.Palette, symbol: str, move msg: veintune.model.Msg) {
+    v.row("nothing", ui.Box { justify: .Center, pad: ui.Insets.xy(0.0, 48.0) }) { mut v =>
+        serumui.components.empty_state(mut v, "card", words, detail, p, symbol, move msg, label)
+    }
+}
+
+priv fn genre_card(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, g: u64, p: serumui.Palette) {
+    let tone = serumui.components.cover_tone(g, p)
+    let st = v.style(ui.Style { pad: ui.Insets.all(12.0), ..veintune.look.press(tone, 16.0, p) })
+    v.col_ix(g, ui.Box { w: veintune.look.px(GENRE_W), gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.Go(.Genre(g)))
+        v.describe_label("Open ${s.genres[g]}")
+        if g < s.lists.len() && !s.lists[g].is_empty() {
+            serumui.components.cover_picture(mut v, "cover", veintune.model.picture(s, s.lists[g][0]), g, GENRE_W - 24.0, GENRE_W - 24.0, 10.0)
+        } else {
+            serumui.components.cover_art(mut v, "cover", g, GENRE_W - 24.0, GENRE_W - 24.0, 10.0)
+        }
+        v.text("name", s.genres[g], v.style(veintune.look.centered(14.0, ui.FACE_SEMIBOLD, p.text)))
+    }
+}
+
+priv fn genres(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, width: f32, p: serumui.Palette) {
+    let st = v.style(ui.Style { pad: ui.Insets.all(20.0), ..veintune.look.surface(p.surface) })
+    let room = std.num.max(width - 40.0, GENRE_W)
+    let fit = std.num.clamp(((room + GENRE_GAP) / (GENRE_W + GENRE_GAP)).to_u64(), 1, s.genres.len())
+    let from = std.num.min(s.genre_at, s.genres.len() - fit)
+    v.col("genres", ui.Box { gap: 14.0, style: st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                veintune.look.heading(mut v, "title", "Popular playlists", 20.0, p)
+                v.text("note", "YouTube Music's top songs. Yours comes first.", v.style(veintune.look.type_of(13.0, ui.FACE_REGULAR, p.muted)))
+            }
+            let less = serumui.components.ButtonSpec { kind: .Ghost, radius: 10.0, disabled: from == 0 }
+            let more = serumui.components.ButtonSpec { kind: .Ghost, radius: 10.0, disabled: from + fit >= s.genres.len() }
+            serumui.components.icon_button(mut v, "less", "Earlier playlists", "chevron.left", less, p, .GenreShift(from - std.num.min(from, fit)))
+            serumui.components.icon_button(mut v, "more", "More playlists", "chevron.right", more, p, .GenreShift(std.num.min(from + fit, s.genres.len() - fit)))
+        }
+        v.row("cards", ui.Box { gap: GENRE_GAP, justify: .SpaceBetween }) { mut v =>
+            for g in from..from + fit { genre_card(mut v, s, g, p) }
+        }
+    }
+}
+
+/// A large cover whose play button comes up under the pointer.
+priv fn feature(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, i: u64, w: f32, p: serumui.Palette) {
+    let here = s.current == .Some(i)
+    let over = v.hover_within(v.scope_id().index(i))
+    let st = v.style(ui.Style { clip_children: true, ..veintune.look.press(serumui.components.cover_tone(i, p), veintune.look.PANEL_RADIUS, p) })
+    v.col_ix(i, ui.Box { w: veintune.look.px(w), style: st }) { mut v =>
+        v.on_click(.Play(i))
+        v.describe_label("Play ${s.tracks[i].title}")
+        v.stack("top", ui.Box { h: veintune.look.px(FEATURED_H) }) { mut v =>
+            let zoom = v.style(ui.Style { scale: if over { 1.05 } else { 1.0 }, transition: .Curve(motion.SETTLE.enter) })
+            v.row("art", ui.Box { h: .Fill, style: zoom }) { mut v => serumui.components.cover_picture(mut v, "cover", veintune.model.picture(s, i), i, w, FEATURED_H, 0.0) }
+            if over || here {
+                let enter = v.style(ui.Style { fade_enter: true, enter_dy: 8.0, pad: ui.Insets.all(14.0) })
+                v.row("act", ui.Box { h: .Fill, align: .End, justify: .End, style: enter }) { mut v =>
+                    serumui.components.play_button(mut v, "play", here && s.playing, 46.0, p, .Play(i))
+                }
+            }
+        }
+        v.col("words", ui.Box { gap: 3.0, pad: ui.Insets.xy(18.0, 16.0) }) { mut v =>
+            let cut = v.style(ui.Style { clip_children: true })
+            // Two lines of title and one of artist, so that the cards stay level.
+            v.col("name", ui.Box { h: veintune.look.px(46.0), style: cut }) { mut v => veintune.look.heading(mut v, "title", s.tracks[i].title, 18.0, p) }
+            v.col("by", ui.Box { h: veintune.look.px(16.0), style: cut }) { mut v =>
+                v.text("artist", s.tracks[i].artist, v.style(veintune.look.type_of(12.0, ui.FACE_REGULAR, p.text.with_alpha(0.84))))
+            }
+        }
+    }
+}
+
+priv fn artists(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, width: f32, p: serumui.Palette) {
+    let st = v.style(ui.Style { pad: ui.Insets.all(20.0), ..veintune.look.surface(p.surface) })
+    let room = std.num.max(((width - 28.0) / (ARTIST_W + GENRE_GAP)).to_u64(), 1)
+    // One face for each artist.
+    let names: Vec<str> = []
+    let whose: Vec<u64> = []
+    for i in s.popular {
+        let first = s.tracks[i].artist.split(", ")[0].clone()
+        if names.len() < room && !names.contains(first) {
+            names.push(move first)
+            whose.push(i)
+        }
+    }
+    v.col("artists", ui.Box { gap: 14.0, style: st }) { mut v =>
+        veintune.look.heading(mut v, "title", "Popular artists", 20.0, p)
+        v.row("faces", ui.Box { justify: .SpaceBetween }) { mut v =>
+            for k in 0..names.len() {
+                let i = whose[k]
+                let face = v.style(ui.Style { pad: ui.Insets.all(10.0), ..veintune.look.press(p.surface, 16.0, p) })
+                v.col_ix(i, ui.Box { w: veintune.look.px(ARTIST_W), gap: 10.0, align: .Center, style: face }) { mut v =>
+                    let first = names[k]
+                    v.on_click(.Query(first.clone()))
+                    v.describe_label("Songs by $first")
+                    serumui.components.cover_picture(mut v, "cover", veintune.model.picture(s, i), i, 104.0, 104.0, 52.0)
+                    v.text("name", first, v.style(veintune.look.centered(13.0, ui.FACE_SEMIBOLD, p.text)))
+                }
+            }
+        }
+    }
+}
+
+priv fn home(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, width: f32, p: serumui.Palette) {
+    serumui.components.type_line(mut v, "hello", veintune.model.HELLO, s.typed, 34.0, p)
+    genres(mut v, s, width, p)
+    if s.popular.is_empty() {
+        waiting(mut v, s, 0, p)
+        return
+    }
+    let large = std.num.min(FEATURED, s.popular.len())
+    v.row("featured", ui.Box { gap: 16.0 }) { mut v =>
+        for k in 0..large { feature(mut v, s, s.popular[k], (width - 32.0) / FEATURED.to_f32(), p) }
+    }
+    veintune.look.heading(mut v, "discover", "Popular right now", 20.0, p)
+    songs(mut v, s, s.popular.slice(large, s.popular.len()), false, p)
+    artists(mut v, s, width, p)
+}
+
+/// Stands where a chart's songs will be, or says why they are not.
+priv fn waiting(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, at: u64, p: serumui.Palette) {
+    if veintune.model.chart_coming(s, at) {
+        nothing(mut v, "Loading what is popular", "This takes a few seconds.", "Search instead", p, "magnifyingglass", .FocusSearch)
+    } else {
+        nothing(mut v, "Could not load the songs", s.chart_error ?? "Try once more.", "Try again", p, "rectangle.stack", .Reload(at))
+    }
+}
+
+/// The best match, larger than the rest, with the same actions as a row.
+priv fn best(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, i: u64, p: serumui.Palette) {
+    let t = s.tracks[i]
+    let here = s.current == .Some(i)
+    let liked = s.liked.contains(i)
+    let st = v.style(ui.Style { pad: ui.Insets.all(16.0), animate: true, ..veintune.look.press(serumui.components.cover_tone(i, p), 18.0, p) })
+    v.row("best", ui.Box { gap: 18.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.Play(i))
+        v.describe_label("Play ${t.title}")
+        serumui.components.cover_picture(mut v, "cover", veintune.model.picture(s, i), i, 104.0, 104.0, 12.0)
+        v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+            let cut = v.style(ui.Style { clip_children: true })
+            v.col("name", ui.Box { h: veintune.look.px(34.0), style: cut }) { mut v => veintune.look.heading(mut v, "title", t.title, 26.0, p) }
+            v.text("artist", t.artist, v.style(veintune.look.type_of(14.0, ui.FACE_REGULAR, p.text.with_alpha(0.84))))
+            v.text("genre", "${veintune.catalog.kind(t, s.genres)}, ${veintune.look.clock(t.length_ms)}", v.style(veintune.look.type_of(12.0, ui.FACE_REGULAR, p.text.with_alpha(0.7))))
+        }
+        serumui.components.glyph_button(mut v, "like", if liked { "Unlike" } else { "Like" }, if liked { .HeartFull } else { .Heart }, 38.0, liked, p, .Like(i))
+        serumui.components.icon_button(mut v, "add", "Add to queue", "plus", serumui.components.ButtonSpec { kind: .Ghost, radius: 10.0 }, p, .Enqueue(i))
+        serumui.components.play_button(mut v, "play", here && s.playing, 48.0, p, if here { .Toggle } else { .Play(i) })
+    }
+}
+
+/// Where to search, as tabs.
+priv fn sources(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, p: serumui.Palette) {
+    let places: [bloodlink.engine.Place; 6] = [.YouTube, .Audius, .Archive, .Commons, .Radio, .File]
+    let names: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..places.len() {
+        names.push(veintune.catalog.place_name(places[i]))
+        if places[i] == s.source { at = i }
+    }
+    serumui.components.tabs(mut v, "source", names, at, 720.0, p, |i| veintune.model.Msg.Source(places[i]))
+}
+
+priv fn search(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, p: serumui.Palette) {
+    let hits = veintune.model.found(s)
+    let asked = !s.query.is_empty()
+    v.col("head", ui.Box { gap: 4.0 }) { mut v =>
+        veintune.look.heading(mut v, "title", if asked { "Results for “${s.query}”" } else { "All songs" }, 30.0, p)
+        if !hits.is_empty() { v.text("count", counted(hits.len(), "song", "songs"), v.style(veintune.look.type_of(13.0, ui.FACE_REGULAR, p.muted))) }
+    }
+    if asked { sources(mut v, s, p) }
+    if hits.is_empty() {
+        let place = veintune.catalog.place_name(s.source)
+        let (words, detail) = if s.searching { ("Searching $place", "This takes a moment.") }
+            else if s.search_error is .Some(why) { ("The search failed", why.clone()) }
+            else if s.source == .File && s.files.is_empty() { ("No music folder yet", "Choose one in your library.") }
+            else { ("No songs found", "Check the spelling, or search somewhere else.") }
+        nothing(mut v, words, detail, "Clear search", p, "magnifyingglass", .Query(""))
+        return
+    }
+    if !asked {
+        songs(mut v, s, hits, false, p)
+        return
+    }
+    best(mut v, s, hits[0], p)
+    if hits.len() > 1 { songs(mut v, s, hits.slice(1, hits.len()), false, p) }
+}
+
+/// The head of a list of songs: its picture, its name and how much there is to hear.
+priv fn banner(
+    mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, name: str, list: Vec<u64>, tone: ui.Color, p: serumui.Palette
+    art: |mut ui.View<veintune.model.Msg>| -> (), act: |mut ui.View<veintune.model.Msg>| -> ()
+) {
+    let ms: u64 = 0
+    for i in list { ms += s.tracks[i].length_ms }
+    let note = if list.is_empty() { "No songs" } else { "${counted(list.len(), "song", "songs")}, ${veintune.look.spell(ms)}" }
+    let st = v.style(ui.Style { pad: ui.Insets.all(20.0), ..veintune.look.surface(tone) })
+    v.row("head", ui.Box { gap: 22.0, align: .Center, style: st }) { mut v =>
+        art(mut v)
+        v.col("words", ui.Box { gap: 10.0 }) { mut v =>
+            veintune.look.heading(mut v, "name", name, 40.0, p)
+            v.text("count", note, v.style(veintune.look.type_of(13.0, ui.FACE_REGULAR, p.text)))
+            act(mut v)
+        }
+    }
+}
+
+/// The name of the folder at `path`.
+priv fn folder_name(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() { if !parts[parts.len() - 1 - i].is_empty() { return parts[parts.len() - 1 - i].clone() } }
+    path.clone()
+}
+
+/// The listener's own music, a part of it at a time.
+priv fn files(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, p: serumui.Palette) {
+    if s.files.is_empty() {
+        if s.reading { nothing(mut v, "Looking for your music", "A large folder takes a moment.", "Go to home", p, "rectangle.stack", .Go(.Home)) }
+        else if s.folder.is_empty() { nothing(mut v, "Play your own music", "Choose a folder with songs. They play to the end.", "Choose a folder", p, "rectangle.stack", .ChooseFolder) }
+        else { nothing(mut v, "No songs in ${folder_name(s.folder)}", "Veintune plays MP3, FLAC, M4A, AAC, OGG, Opus, WAV, WMA and WebM.", "Choose another folder", p, "rectangle.stack", .ChooseFolder) }
+        return
+    }
+    let first = s.tracks[s.files[0]]
+    banner(mut v, s, folder_name(s.folder), s.files, p.accent_soft, p, { mut v =>
+        serumui.components.cover_picture(mut v, "cover", veintune.model.picture(s, s.files[0]), first.title.len(), COVER_W, COVER_W, 14.0)
+    }, { mut v =>
+        v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+            let plain = serumui.components.ButtonSpec { radius: 12.0, disabled: s.reading }
+            serumui.components.button(mut v, "play", "Play all", serumui.components.ButtonSpec { kind: .Primary, radius: 12.0 }, p, .PlayFiles)
+            serumui.components.button(mut v, "other", "Change folder", plain, p, .ChooseFolder)
+            serumui.components.button(mut v, "again", if s.reading { "Reading" } else { "Refresh" }, plain, p, .ReadFolder)
+        }
+    })
+    let shown = veintune.model.files_shown(s)
+    songs(mut v, s, shown, false, p)
+    if s.files.len() <= veintune.model.FILES_SHOWN { return }
+    let (from, step) = (s.files_from, veintune.model.FILES_SHOWN)
+    v.row("parts", ui.Box { gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+        let less = serumui.components.ButtonSpec { radius: 10.0, disabled: from == 0 }
+        let more = serumui.components.ButtonSpec { radius: 10.0, disabled: from + step >= s.files.len() }
+        serumui.components.button(mut v, "less", "Earlier", less, p, .FilesFrom(from - std.num.min(from, step)))
+        v.text("where", "${from + 1} to ${from + shown.len()} of ${s.files.len()}", v.style(veintune.look.type_of(13.0, ui.FACE_REGULAR, p.muted)))
+        serumui.components.button(mut v, "more", "More", more, p, .FilesFrom(from + step))
+    }
+}
+
+priv fn library(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, p: serumui.Palette) {
+    v.row("tabs", ui.Box { align: .Center }) { mut v => serumui.components.tabs(mut v, "which", ["Liked songs", "Your files"], s.shelf, 280.0, p, |t| veintune.model.Msg.Shelves(t)) }
+    if s.shelf == 1 { return files(mut v, s, p) }
+    if s.liked.is_empty() {
+        veintune.look.heading(mut v, "title", "Liked songs", 30.0, p)
+        nothing(mut v, "Keep the music you love", "Press the heart on a song and it stays here.", "Find music", p, "rectangle.stack", .Go(.Search))
+        return
+    }
+    banner(mut v, s, "Liked songs", s.liked, p.accent_soft, p, { mut v =>
+        let tile = v.style(ui.Style { bg: .Some(p.accent), radius: 14.0 })
+        v.row("tile", ui.Box { w: veintune.look.px(COVER_W), h: veintune.look.px(COVER_W), align: .Center, justify: .Center, style: tile }) { mut v =>
+            v.decorative()
+            serumui.components.glyph(mut v, "heart", .HeartFull, 64.0, p.text)
+        }
+    }, { mut v => serumui.components.button(mut v, "play", "Play all", serumui.components.ButtonSpec { kind: .Primary, radius: 12.0 }, p, .PlayLiked) })
+    songs(mut v, s, s.liked, false, p)
+}
+
+priv fn queue(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, p: serumui.Palette) {
+    v.row("tabs", ui.Box { align: .Center }) { mut v =>
+        serumui.components.tabs(mut v, "which", ["Queue", "Recently played"], s.tab, 280.0, p, |t| veintune.model.Msg.Tab(t))
+        v.space()
+        if s.tab == 0 && !s.queue.is_empty() {
+            serumui.components.button(mut v, "clear", "Clear queue", serumui.components.ButtonSpec { radius: 10.0 }, p, .ClearQueue)
+        }
+    }
+    if s.tab == 0 && s.current is .Some(i) {
+        v.col("now", ui.Box { gap: 8.0 }) { mut v =>
+            veintune.look.heading(mut v, "title", "Playing now", 16.0, p)
+            songs(mut v, s, [i], false, p)
+        }
+    }
+    let list = if s.tab == 0 { s.queue } else { s.recent }
+    if list.is_empty() {
+        let words = if s.tab == 0 { "Nothing lined up" } else { "Nothing played yet" }
+        nothing(mut v, words, "Add songs with the plus button, or open a playlist.", "Find music", p, "list.bullet", .Go(.Search))
+        return
+    }
+    v.col("list", ui.Box { gap: 8.0 }) { mut v =>
+        let ms: u64 = 0
+        for i in list { ms += s.tracks[i].length_ms }
+        veintune.look.heading(mut v, "title", if s.tab == 0 { "Next up" } else { "Newest first" }, 16.0, p)
+        v.text("size", "${counted(list.len(), "song", "songs")}, ${veintune.look.spell(ms)}", v.style(veintune.look.type_of(13.0, ui.FACE_REGULAR, p.muted)))
+        songs(mut v, s, list, s.tab == 0, p)
+    }
+}
+
+priv fn genre(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, g: u64, p: serumui.Palette) {
+    let list = veintune.model.in_genre(s, g)
+    let count = list.len()
+    banner(mut v, s, s.genres[g], list, serumui.components.cover_tone(g, p), p, { mut v =>
+        serumui.components.cover_art(mut v, "cover", g, COVER_W, COVER_W, 14.0)
+    }, { mut v =>
+        if count > 0 { serumui.components.button(mut v, "play", "Play all", serumui.components.ButtonSpec { kind: .Primary, size: .Lg, radius: 12.0 }, p, .PlayGenre(g)) }
+    })
+    if count == 0 && g < s.charts.len() { return waiting(mut v, s, g, p) }
+    if count == 0 {
+        nothing(mut v, "No ${s.genres[g]} songs yet", "Search for one instead.", "Back to home", p, "rectangle.stack", .Go(.Home))
+        return
+    }
+    songs(mut v, s, list, false, p)
+}
+
+const TILE_GAP: f32 = 12.0
+const TILE_H: f32 = 152.0
+
+priv fn counted(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+priv fn stats(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, width: f32, p: serumui.Palette) {
+    v.row("head", ui.Box { align: .Center }) { mut v =>
+        veintune.look.heading(mut v, "title", "Your stats", 30.0, p)
+        v.space()
+        // Nothing is stored yet, so the figures start over with the window.
+        serumui.components.badge(mut v, "since", "Since you opened Veintune", .Neutral, p)
+    }
+    let time = veintune.look.spell(s.listened_ms)
+    let small = (width - TILE_GAP * 2.0) * 0.25
+    let tall = TILE_H * 2.0 + TILE_GAP
+    v.row("tiles", ui.Box { gap: TILE_GAP }) { mut v =>
+        let big = serumui.components.FigureTile { label: "Listening time", value: time.clone(), tone: .Deep, size: std.num.min(72.0, (small * 2.0 - 40.0) / (time.len().to_f32() * 0.56)) }
+        serumui.components.figure_tile(mut v, "time", big, small * 2.0, tall, p)
+        v.col("left", ui.Box { w: veintune.look.px(small), gap: TILE_GAP }) { mut v =>
+            let songs = serumui.components.FigureTile { label: "Songs played", value: "${s.started}", detail: "${s.heard.len()} different", tone: .Light }
+            serumui.components.figure_tile(mut v, "songs", songs, small, TILE_H, p)
+            let liked = serumui.components.FigureTile { label: "Liked songs", value: "${s.liked.len()}", tone: .Accent }
+            serumui.components.figure_tile(mut v, "liked", liked, small, TILE_H, p)
+        }
+        v.col("right", ui.Box { w: veintune.look.px(small), gap: TILE_GAP }) { mut v =>
+            let artists = serumui.components.FigureTile { label: "Artists", value: "${veintune.model.artists_heard(s)}" }
+            serumui.components.figure_tile(mut v, "artists", artists, small, TILE_H, p)
+            let each = if s.started > 0 { s.listened_ms / s.started } else { 0 }
+            let average = serumui.components.FigureTile { label: "Time per song", value: veintune.look.clock(each) }
+            serumui.components.figure_tile(mut v, "average", average, small, TILE_H, p)
+        }
+    }
+    if s.heard.is_empty() {
+        let st = v.style(ui.Style { bg: .Some(p.raised), radius: 18.0, pad: ui.Insets.xy(22.0, 20.0) })
+        v.col("none", ui.Box { gap: 5.0, style: st }) { mut v =>
+            veintune.look.heading(mut v, "title", "Nothing played yet", 18.0, p)
+            v.text("detail", "The songs you play most show up here.", v.style(veintune.look.type_of(13.0, ui.FACE_REGULAR, p.muted)))
+        }
+    } else {
+        top_songs(mut v, s, p)
+        by_genre(mut v, s, width, p)
+    }
+    let st = v.style(ui.Style { bg: .Some(p.raised), radius: 18.0, pad: ui.Insets.xy(20.0, 18.0) })
+    v.col("library", ui.Box { gap: 10.0, style: st }) { mut v =>
+        v.text("title", "Your library", v.style(veintune.look.type_of(13.0, ui.FACE_SEMIBOLD, p.muted)))
+        v.row("counts", ui.Box { gap: 12.0 }) { mut v =>
+            let counts = [(s.liked.len(), "Liked songs"), (s.queue.len(), "In the queue"), (veintune.model.genres_heard(s), if s.charts.is_empty() { "Genres heard" } else { "Playlists heard" })]
+            for i in 0..counts.len() {
+                v.col_ix(i, ui.Box { gap: 1.0 }) { mut v =>
+                    veintune.look.heading(mut v, "count", "${counts[i].0}", 34.0, p)
+                    v.text("name", counts[i].1, v.style(veintune.look.type_of(13.0, ui.FACE_SEMIBOLD, p.muted)))
+                }
+            }
+        }
+    }
+}
+
+/// The songs started most often, with how often.
+priv fn top_songs(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, p: serumui.Palette) {
+    let top = veintune.model.most_played(s, veintune.model.TOP)
+    let most = if top.is_empty() { 0 } else { top[0].times }
+    v.col("top", ui.Box { gap: 8.0 }) { mut v =>
+        veintune.look.heading(mut v, "title", "Most played", 20.0, p)
+        v.text("note", if most > 1 { "Your favourite was started $most times." } else { "Play a song again and it rises here." }, v.style(veintune.look.type_of(13.0, ui.FACE_REGULAR, p.muted)))
+        let which: Vec<u64> = [t.track for t in top]
+        songs(mut v, s, which, false, p)
+    }
+}
+
+priv fn by_genre(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, width: f32, p: serumui.Palette) {
+    let bar = v.style(ui.Style { bg: .Some(p.accent), radius: 6.0 })
+    let space = std.num.max(width - 190.0, 60.0)
+    serumui.components.spotlight_card(mut v, "by", if s.charts.is_empty() { "Songs by genre" } else { "Songs by playlist" }, "", false, p) { mut v =>
+        for g in 0..s.genres.len() {
+            let count = veintune.model.heard_in(s, g)
+            if count > 0 {
+                v.row_at("genre", g, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.text_box("name", s.genres[g], veintune.look.px(90.0), .Hug, v.style(veintune.look.type_of(13.0, ui.FACE_SEMIBOLD, p.text)))
+                    v.rect("bar", ui.Box { w: veintune.look.px(space * count.to_f32() / s.heard.len().to_f32()), h: veintune.look.px(18.0), style: bar })
+                    v.spring_size()
+                    v.text("count", "$count", v.style(veintune.look.type_of(13.0, ui.FACE_REGULAR, p.muted)))
+                }
+            }
+        }
+    }
+}
+
+priv fn settings(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, p: serumui.Palette) {
+    veintune.look.heading(mut v, "title", "Settings", 30.0, p)
+    serumui.components.spotlight_card(mut v, "theme", "Look", "Glass shows your desktop, blurred, behind the panels.", false, p) { mut v =>
+        let at: u64 = if s.theme == .Glass { 1 } else { 0 }
+        serumui.components.tabs(mut v, "pick", ["Solid", "Glass"], at, 240.0, p, |i| veintune.model.Msg.Theme(if i == 1 { .Glass } else { .Solid }))
+        let names: Vec<str> = []
+        let colors: Vec<ui.Color> = []
+        let worn: u64 = 0
+        for i in 0..veintune.look.HUES.len() {
+            let h = veintune.look.HUES[i]
+            names.push(veintune.look.hue_name(h))
+            colors.push(veintune.look.hue_color(h))
+            if h == s.hue { worn = i }
+        }
+        serumui.components.swatches(mut v, "hues", names, colors, worn, p, |i| veintune.model.Msg.Hue(veintune.look.HUES[i]))
+    }
+    serumui.components.spotlight_card(mut v, "player", "Player", "", false, p) { mut v =>
+        serumui.components.switch_toggle(mut v, "shuffle", "Shuffle", s.shuffle, p, .Shuffle)
+        serumui.components.switch_toggle(mut v, "library", "Show names in the library", s.library_open, p, .Library)
+        serumui.components.switch_toggle(mut v, "now", "Show what is playing", s.now_open, p, .NowPlaying)
+    }
+    serumui.components.spotlight_card(mut v, "keys", "Keyboard", "", false, p) { mut v =>
+        let list = [("K", "Search"), ("P", "Play or pause"), ("N", "Next song"), ("B", "Previous song"), ("↑", "Louder"), ("↓", "Quieter")]
+        for i in 0..list.len() {
+            v.row_at("key", i, ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                v.row("keys", ui.Box { w: veintune.look.px(90.0), gap: 5.0, align: .Center }) { mut v =>
+                    serumui.components.kbd(mut v, "ctrl", "Ctrl", p)
+                    serumui.components.kbd(mut v, "key", list[i].0, p)
+                }
+                v.text("does", list[i].1, v.style(veintune.look.type_of(13.0, ui.FACE_REGULAR, p.muted)))
+            }
+        }
+    }
+}
+
+/// Draws the current page in a column `width` points wide.
+pub fn show(mut v: ui.View<veintune.model.Msg>, s: veintune.model.State, width: f32, p: serumui.Palette) {
+    let st = v.style(ui.Style { pad: ui.Insets.all(PAD), fade_enter: true, enter_dy: 10.0, ..veintune.look.panel(s.theme, p) })
+    // On the page's panel, cards take the next lighter surface.
+    let q = serumui.Palette { surface: p.raised, ..p }
+    let inner = width - PAD * 2.0
+    // The key names the page, so that each keeps its own scroll position and arrives anew.
+    let key = match s.page { .Home => "home", .Search => "search", .Library => "library", .Queue => "queue", .Stats => "stats", .Settings => "settings", .Genre(_) => "genre" }
+    v.scroll(key, ui.Box { w: veintune.look.px(width), h: .Fill, gap: 20.0, style: st }) { mut v =>
+        match s.page {
+            .Home => home(mut v, s, inner, q)
+            .Search => search(mut v, s, q)
+            .Library => library(mut v, s, q)
+            .Queue => queue(mut v, s, q)
+            .Stats => stats(mut v, s, inner, q)
+            .Settings => settings(mut v, s, q)
+            .Genre(g) => genre(mut v, s, g, q)
+        }
+    }
+}

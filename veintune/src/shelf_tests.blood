@@ -1,0 +1,130 @@
+namespace veintune.model
+
+priv fn file(id: str, title: str) -> bloodlink.engine.Song {
+    bloodlink.engine.Song { place: .File, id: id.clone(), title: title.clone(), artist: "Me", length_ms: 5_000 }
+}
+
+priv fn shelved(songs: Vec<bloodlink.engine.Song>) -> State {
+    let s = fresh()
+    apply(mut s, .Shelf(.Songs { folder: "C:/Music", songs: songs.clone() }))
+    s
+}
+
+test "the start asks for the folder of another day" {
+    let s = recalling(0)
+    assert s.wishes.len() == 1 && s.wishes[0] is .Recall && listening(s)
+    apply(mut s, .Shelf(.Nothing))
+    assert listening(s)
+    apply(mut s, .News(.NotFound { ask: 1, why: "no network" }))
+    apply(mut s, .News(.NotFound { ask: 2, why: "no network" }))
+    assert !listening(s)
+}
+
+test "a file plays from its path and is followed by the next file" {
+    let s = shelved([file("C:/Music/a.mp3", "A"), file("C:/Music/b.mp3", "B")])
+    apply(mut s, .PlayFiles)
+    assert s.orders.len() == 1
+    assert s.orders[0] is .Play { song, .. } && song.id == "C:/Music/a.mp3" && song.place == .File
+    apply(mut s, .News(.Finished { serial: s.serial, cut: .None }))
+    assert s.current == .Some(s.files[1]) && s.playing
+    apply(mut s, .News(.Finished { serial: s.serial, cut: .None }))
+    assert !s.playing
+    apply(mut s, .Next)
+    assert s.current == .Some(s.files[0])
+}
+
+test "other songs are not followed by files" {
+    let s = shelved([file("a", "A")])
+    apply(mut s, .Play(s.samples - 1))
+    apply(mut s, .Next)
+    assert s.current == .Some(0)
+}
+
+test "shuffle with a single file plays it again when asked and stops otherwise" {
+    let s = shelved([file("a", "A")])
+    apply(mut s, .Shuffle)
+    apply(mut s, .PlayFiles)
+    apply(mut s, .Next)
+    assert s.current == .Some(s.files[0]) && s.playing
+    apply(mut s, .News(.Finished { serial: s.serial, cut: .None }))
+    assert !s.playing
+}
+
+test "reading the folder again keeps places and drops what is gone" {
+    let s = shelved([file("a", "A"), file("b", "B")])
+    let b = s.files[1]
+    apply(mut s, .Like(b))
+    apply(mut s, .Shelf(.Songs { folder: "C:/Music", songs: [file("c", "C"), file("b", "B2")] }))
+    assert s.files.len() == 2 && s.files[1] == b
+    assert s.tracks[b].title == "B2" && s.liked == [b]
+}
+
+test "own files are found at once and only where they are searched for" {
+    let s = shelved([file("a", "Moon"), file("b", "Sun")])
+    apply(mut s, .Source(.File))
+    apply(mut s, .Query("moon me"))
+    assert found(s) == [s.files[0]] && !s.searching && s.orders.is_empty()
+    apply(mut s, .Source(.YouTube))
+    assert !found(s).contains(s.files[0])
+}
+
+test "a long list shows a part, and only its pictures are asked for" {
+    let many: Vec<bloodlink.engine.Song> = []
+    for i in 0..120u64 { many.push(bloodlink.engine.Song { cover: "file:x", ..file("$i", "T$i") }) }
+    let s = shelved(many)
+    pictures_due(mut s)
+    apply(mut s, .Shelves(1))
+    assert pictures_due(mut s).len() == FILES_SHOWN
+    apply(mut s, .FilesFrom(100))
+    assert files_shown(s).len() == 20
+    apply(mut s, .FilesFrom(500))
+    assert s.files_from == 100
+}
+
+test "a folder that cannot be read says so and can be asked for again" {
+    let s = fresh()
+    apply(mut s, .ChooseFolder)
+    apply(mut s, .ChooseFolder)
+    assert s.wishes.len() == 1
+    apply(mut s, .Shelf(.Failed { why: "gone" }))
+    assert s.notice.is_some() && !s.reading
+    apply(mut s, .ChooseFolder)
+    assert s.wishes.len() == 2
+}
+
+test "the folder is remembered for another day" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = "${std.test.TempDir.path(dir)}/.veintune"
+        assert veintune.shelf.recalled(home).is_empty()
+        veintune.shelf.remember(home, "D:/Musik ü")
+        assert veintune.shelf.recalled(home) == "D:/Musik ü"
+    }
+}
+
+test "the reader answers with the remembered folder, and says when it is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, veintune.shelf.Dialog } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = std.test.TempDir.path(dir).replace("\\", "/")
+        std.sys.Fs.write_atomic("$home/Me - Tune.mp3", std.bytes.of_str("x").view_of())?
+        veintune.shelf.remember(home, home)
+        let asks = std.sync.Channel.unbounded<veintune.shelf.Ask>()
+        let back = std.sync.Channel.unbounded<veintune.shelf.Told>()
+        let s = recalling(0)
+        let _ = asks.send(.Recall)
+        let _ = asks.send(.Read { folder: "$home/gone" })
+        // Closed only after the answers, for a closed line ends the reading.
+        scope {
+            let reader = fork { veintune.shelf.run(asks, back, home) }
+            for _ in 0..4u64 { if back.recv_timeout(5_000_000_000) is .Ok(told) { apply(mut s, .Shelf(told)) } }
+            asks.close()
+            std.tasks.Task.join_ok(move reader)
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move back)
+        assert s.files.len() == 1 && s.tracks[s.files[0]].title == "Tune" && s.tracks[s.files[0]].artist == "Me"
+        assert s.notice.is_some() && !s.reading
+    }
+}
