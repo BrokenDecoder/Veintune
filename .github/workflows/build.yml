@@ -127,6 +127,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "Veintune-$GITHUB_REF_NAME-windows-x64.zip" --verify-tag \
-            --title "Veintune $GITHUB_REF_NAME" \
-            --notes "Windows x64. Unzip and run veintune.exe. Windows may warn about it, because it is not signed."
+          zip="Veintune-$GITHUB_REF_NAME-windows-x64.zip"
+          # A release made by hand for this tag keeps its title and notes, and gets the file.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$zip" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$zip" --verify-tag \
+              --title "Veintune $GITHUB_REF_NAME" \
+              --notes "Windows x64. Unzip and run veintune.exe. Windows may warn about it, because it is not signed."
+          fi
