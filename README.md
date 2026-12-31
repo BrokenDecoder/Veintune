@@ -77,6 +77,8 @@ dotdl download https://open.spotify.com/track/...
 
 [PORTING.md](PORTING.md) lists how the ports differ from the originals.
 
+[The build workflow](.github/workflows/build.yml) builds and tests on Windows, Linux and macOS.
+
 ## Tests
 
 ```sh

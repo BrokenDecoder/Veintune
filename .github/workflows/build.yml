@@ -1,6 +1,6 @@
-# Builds the parts that run outside Windows on Linux and macOS, and runs their tests.
+# Builds and tests on Windows, Linux and macOS.
 # A green run means they build and the tests pass; it does not mean sound or the window were tried.
-name: Linux and macOS
+name: Build
 
 on:
   push:
@@ -52,6 +52,45 @@ jobs:
 
       - name: Test
         if: success() || failure()
+        run: |
+          failed=0
+          for package in opus bture music bloodlink veintune; do
+            blood test "$package" || failed=1
+          done
+          exit $failed
+
+  windows:
+    name: windows-latest
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runner already has Clang, lld-link and the Windows SDK.
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://blood-lang.org/install.ps1 -OutFile "$env:RUNNER_TEMP\blood.ps1"
+          & "$env:RUNNER_TEMP\blood.ps1" -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -Append $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" | Out-File -Append $env:GITHUB_PATH
+
+      - name: Check
+        run: blood check .
+
+      - name: Build Veintune and the console player
+        run: |
+          blood build veintune.main -o out/veintune.exe
+          python veintune/icon/stamp.py out/veintune.exe
+          blood build bloodlink_cli.main -o out/bloodlink.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: veintune-windows
+          path: out/*.exe
+
+      - name: Test
+        shell: bash
         run: |
           failed=0
           for package in opus bture music bloodlink veintune; do
